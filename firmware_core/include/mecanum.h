@@ -103,6 +103,24 @@ extern "C" {
 #define MECANUM_RR 3
 #define MECANUM_WHEEL_COUNT 4
 
+/*
+ * Wheel naming, fixed 2026-12-01 (Chinese names are authoritative in the docs:
+ * 22_总电路连接方案.md section 0.1-A). Left/right is a GROUPING label, not an
+ * instantaneous rotation direction: pick one wheel as the baseline ("left-spin
+ * front"), the wheel turning the SAME way is "left-spin rear", the other pair
+ * is "right-spin front / right-spin rear". Mirror-mounted motors make
+ * "same spin direction" == "same side", so the two notions agree.
+ *
+ *   WHEEL_LS_F (左旋前) = FL = 0    WHEEL_LS_R (左旋后) = RL = 2
+ *   WHEEL_RS_F (右旋前) = FR = 1    WHEEL_RS_R (右旋后) = RR = 3
+ *
+ * Old labels M1..M4 are retired: M1=左旋前, M2=右旋前, M3=左旋后, M4=右旋后.
+ */
+#define WHEEL_LS_F MECANUM_FL /* left-spin front */
+#define WHEEL_LS_R MECANUM_RL /* left-spin rear  */
+#define WHEEL_RS_F MECANUM_FR /* right-spin front */
+#define WHEEL_RS_R MECANUM_RR /* right-spin rear  */
+
 /* ------------------------------------------------------------------ */
 /* Data types                                                          */
 /* ------------------------------------------------------------------ */

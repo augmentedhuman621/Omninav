@@ -66,7 +66,7 @@ typedef struct
   uint16_t      in1;     /* AIN1 / BIN1 */
   uint16_t      in2;     /* AIN2 / BIN2 */
   uint32_t      ch;      /* TIM1 channel */
-  const char   *name;    /* silkscreen M1..M4 */
+  const char   *name;    /* wheel name, see 22 section 0.1-A */
 } app_wheel_t;
 
 typedef enum
@@ -78,24 +78,26 @@ typedef enum
 
 /* Private variables ---------------------------------------------------------*/
 /*
- * Wheel order = M1..M4; pins follow the 06 section 5.1.1 TFT_LCD silkscreen table:
- *   M1: PWM PE9 (D6)   AIN1 PE7 (D4)  AIN2 PE8 (D5)
- *   M2: PWM PE11(D8)   BIN1 PE10(D7)  BIN2 PE12(D9)
- *   M3: PWM PE13(D10)  AIN1 PD0 (D2)  AIN2 PD1 (D3)
- *   M4: PWM PE14(D11)  BIN1 PD8 (D13) BIN2 PD9 (D14)
+ * Wheel order, fixed 2026-12-01 (old labels retired; mirror-mounted motors make
+ * "same spin direction" == "same side", see 22_总电路连接方案.md 0.1-A):
+ *   0 LS_F 左旋前 : PWM PE9 (D6)   AIN1 PE7 (D4)  AIN2 PE8 (D5)    #1 A channel
+ *   1 RS_F 右旋前 : PWM PE11(D8)   BIN1 PE10(D7)  BIN2 PE12(D9)    #1 B channel
+ *   2 LS_R 左旋后 : PWM PE13(D10)  AIN1 PD0 (D2)  AIN2 PD1 (D3)    #2 A channel
+ *   3 RS_R 右旋后 : PWM PE14(D11)  BIN1 PD8 (D13) BIN2 PD9 (D14)   #2 B channel
+ * This order equals mecanum.h [FL, FR, RL, RR] = [0,1,2,3].
  */
 static const app_wheel_t k_wheel[4] =
 {
-  { GPIOE, GPIO_PIN_7,  GPIO_PIN_8,  TIM_CHANNEL_1, "M1" },
-  { GPIOE, GPIO_PIN_10, GPIO_PIN_12, TIM_CHANNEL_2, "M2" },
-  { GPIOD, GPIO_PIN_0,  GPIO_PIN_1,  TIM_CHANNEL_3, "M3" },
-  { GPIOD, GPIO_PIN_8,  GPIO_PIN_9,  TIM_CHANNEL_4, "M4" }
+  { GPIOE, GPIO_PIN_7,  GPIO_PIN_8,  TIM_CHANNEL_1, "LS_F" }, /* 左旋前 */
+  { GPIOE, GPIO_PIN_10, GPIO_PIN_12, TIM_CHANNEL_2, "RS_F" }, /* 右旋前 */
+  { GPIOD, GPIO_PIN_0,  GPIO_PIN_1,  TIM_CHANNEL_3, "LS_R" }, /* 左旋后 */
+  { GPIOD, GPIO_PIN_8,  GPIO_PIN_9,  TIM_CHANNEL_4, "RS_R" }  /* 右旋后 */
 };
 
 static TIM_HandleTypeDef htim1_app;
 
 static app_state_t g_state;              /* current safety state */
-static uint8_t     g_wheel;              /* 0..3 = M1..M4 */
+static uint8_t     g_wheel;              /* 0..3 = LS_F/RS_F/LS_R/RS_R */
 static uint8_t     g_fwd;                /* 1 = FWD, 0 = REV */
 static uint8_t     g_duty;               /* 0..OMNINAV_APP_DUTY_MAX (%) */
 static uint32_t    g_last_cmd_tick;      /* HAL tick of the last valid command */
@@ -143,7 +145,7 @@ static const char *app_state_name(void)
 static void app_print_help(void)
 {
   uart_printf("[A02] keys (single char, no Enter):\r\n");
-  uart_printf("[A02]   1..4 = select wheel M1..M4 (duty resets to 0)\r\n");
+  uart_printf("[A02]   1..4 = select wheel LS_F/RS_F/LS_R/RS_R (duty resets to 0)\r\n");
   uart_printf("[A02]   f / r = direction FWD / REV (PWM forced to 0 first)\r\n");
   uart_printf("[A02]   + / - = duty step 5%%   range 0..%lu%%\r\n",
               (unsigned long)OMNINAV_APP_DUTY_MAX);
@@ -163,8 +165,8 @@ static void app_print_banner(void)
   uart_printf("[A02] build : %s %s\r\n", __DATE__, __TIME__);
   uart_printf("[A02] safety: boot STBY=0/PWM=0/IN=0 (coast); timeout=%lu ms; duty_max=%lu%%\r\n",
               (unsigned long)OMNINAV_CMD_TIMEOUT_MS, (unsigned long)OMNINAV_APP_DUTY_MAX);
-  uart_printf("[A02] wheel : 1=M1(PE9/PE7,PE8)  2=M2(PE11/PE10,PE12)\r\n");
-  uart_printf("[A02]         3=M3(PE13/PD0,PD1) 4=M4(PE14/PD8,PD9)\r\n");
+  uart_printf("[A02] wheel : 1=LS_F(PE9/PE7,PE8)  2=RS_F(PE11/PE10,PE12)\r\n");
+  uart_printf("[A02]         3=LS_R(PE13/PD0,PD1) 4=RS_R(PE14/PD8,PD9)\r\n");
   uart_printf("[A02] port  : USART1 debug (single-char); frozen USART2 NOT touched\r\n");
   uart_printf("[A02] pre   : STBY(PE15) must be wired to TB6612, NOT tied to 3.3V\r\n");
   uart_printf("[A02] ==================================================\r\n");
@@ -607,7 +609,7 @@ void app_single_wheel_run(void)
  *  Appendix: command/state overview (keep in sync with the implementation)
  *
  *  command      action
- *  1..4        select wheel M1..M4 (duty reset to 0; when RUNNING, drop to ARMED first)
+ *  1..4        select wheel LS_F/RS_F/LS_R/RS_R (duty reset to 0; when RUNNING, drop to ARMED first)
  *  f / r       direction FWD / REV (PWM to 0 first + 5 ms dead-time, duty reset to 0)
  *  + / -       duty +/-5%, range 0..OMNINAV_APP_DUTY_MAX
  *  g           arm (STBY=1, PWM=0 brake, standing by)
