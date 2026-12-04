@@ -14,6 +14,12 @@ Usage (from a normal PowerShell prompt):
     ...\\serial_console.py --port COM6 --send m         # send 'm' on connect
     ...\\serial_console.py --port COM6 --send m --auto-reset   # RST via DTR
 
+A-02 single-wheel firmware (OMNINAV_APP_SINGLE_WHEEL=1) needs a heartbeat:
+its 200 ms command timeout revokes the output as soon as no valid character
+arrives, so --a02 or --auto-hb makes the console send 'k' continuously:
+    ...\\serial_console.py --a02 --reset --for 60
+    then: 1 (wheel) -> f (dir) -> + + (10%) -> g (arm) -> watch it turn
+
 Notes:
   * default port is auto-detected as the CH340 (USB VID:PID 1A86:7523);
   * DTR/RTS are deasserted right after opening, because the on-board CH340 is
@@ -162,6 +168,21 @@ def main() -> int:
         help="once bench stage C is reached, walk a fixed measurement sequence "
         "(duty/STBY/direction) with ~8 s between steps, printing what to measure",
     )
+    parser.add_argument(
+        "--auto-hb",
+        dest="auto_hb_ms",
+        type=float,
+        default=0.0,
+        metavar="MS",
+        help="send the A-02 heartbeat 'k' every MS milliseconds while connected "
+        "(0 = off; A-02 firmware revokes the output after 200 ms of silence)",
+    )
+    parser.add_argument(
+        "--a02",
+        action="store_true",
+        help="single-wheel (A-02) helper: enable a 100 ms 'k' heartbeat and print the "
+        "1..4 -> f/r -> +/- -> g key flow",
+    )
     args = parser.parse_args()
 
     if args.list:
@@ -201,6 +222,11 @@ def main() -> int:
         print("press the board RESET button, then type: m  -> q  -> + +  -> g  -> f / r  -> s")
         print("Ctrl+C to quit\n")
 
+    if args.a02:
+        print("[A02] key flow: 1/2/3/4 = LS_F/RS_F/LS_R/RS_R  ->  f or r  ->  + + (10%)  ->  g")
+        print("[A02] 'k' heartbeat is sent automatically to feed the 200 ms watchdog; 's' stops")
+        print("[A02] note: selecting a wheel or changing direction resets duty to 0%\n")
+
     if args.reset:
         ser.dtr = False
         time.sleep(0.05)
@@ -223,6 +249,22 @@ def main() -> int:
     diag_index = 0
     diag_next = 0.0
     deadline = time.time() + args.run_seconds if args.run_seconds > 0 else None
+
+    # A-02 heartbeat: the firmware revokes the output after 200 ms without any
+    # valid character, so keep 'k' flowing while the operator drives the wheel.
+    hb_period = args.auto_hb_ms / 1000.0
+    if args.a02 and hb_period <= 0.0:
+        hb_period = 0.1
+    hb_next = 0.0
+    hb_armed = False
+    hb_announced = False
+    # With an explicit --auto-hb the operator asked for it: start right away.
+    # With --a02 alone, wait for the [A02] banner (or 2 s) so the boot prompt is
+    # not disturbed by stray 'k' characters.
+    hb_arm_at = time.time() if (args.auto_hb_ms > 0.0) else time.time() + 2.0
+    if hb_period > 200.0:
+        hb_period = 200.0
+        print("[hb] clamped to 200 ms (A-02 timeout)")
     try:
         while True:
             if deadline is not None and time.time() >= deadline:
@@ -237,6 +279,16 @@ def main() -> int:
                 ser.write(ch)
                 shown = ch.decode("ascii", "replace")
                 print(f"[tx] {shown!r}")
+            if hb_period > 0.0:
+                if (not hb_armed) and time.time() >= hb_arm_at:
+                    hb_armed = True
+                    hb_next = time.time()
+                if hb_armed and time.time() >= hb_next:
+                    ser.write(b"k")
+                    hb_next = time.time() + hb_period
+                    if not hb_announced:
+                        hb_announced = True
+                        print(f"[hb] sending 'k' every {hb_period * 1000:.0f} ms (200 ms watchdog)")
             if diag_active and diag_index < len(DIAG_STEPS) and time.time() >= diag_next:
                 _, payload, title, expect = DIAG_STEPS[diag_index]
                 ser.write(payload)
@@ -263,6 +315,9 @@ def main() -> int:
                         ser.write(b"m")
                         auto_bench_armed = False
                         print("[tx] 'm'  (auto: entered MOTOR bench)")
+                    if hb_period > 0.0 and (not hb_armed) and "[A02]" in line:
+                        hb_armed = True
+                        hb_next = time.time()
                     if probe_skip_armed and "PIN PROBE" in line:
                         ser.write(b"q")
                         probe_skip_armed = False
