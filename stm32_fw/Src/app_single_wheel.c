@@ -46,7 +46,7 @@
 #define OMNINAV_APP_DUTY_MAX 50u        /* output limit: 50% by default (macro adjustable, A-02 starts conservative) */
 #endif
 
-#define APP_VERSION          "v0.1"
+#define APP_VERSION          "v0.2"   /* v0.2: 'a' all-four-wheel target + '5'..'8' per-wheel direction invert */
 #define APP_DUTY_STEP        5u         /* key duty step 5% */
 #define APP_CTRL_PERIOD_MS   20u        /* 20 ms scheduling skeleton */
 #define APP_STATUS_MS        500u       /* periodic status print */
@@ -104,6 +104,8 @@ static uint32_t    g_last_cmd_tick;      /* HAL tick of the last valid command *
 static char        g_last_cmd;           /* last valid command character */
 static uint32_t    g_dir_block_until;    /* direction dead-time: no output before this tick */
 static uint32_t    g_last_revoke_ms;     /* measured latency of the last revoke: last valid cmd -> revoke */
+static uint8_t     g_all;                /* 1 = target is all four wheels, 0 = only g_wheel */
+static uint8_t     g_inv[4];             /* per-wheel direction invert: 1 = swap that wheel's FWD/REV */
 
 /* External symbols: provided by main.c */
 extern UART_HandleTypeDef huart1;
@@ -115,6 +117,7 @@ static void app_print_banner(void);
 static void app_print_help(void);
 static void app_print_status(void);
 static const char *app_state_name(void);
+static const char *app_target_name(void);
 static void app_pwm_all(uint32_t ccr);
 static void app_dir_all_off(void);
 static void app_output_disabled(void);
@@ -142,10 +145,18 @@ static const char *app_state_name(void)
   return "RUNNING";
 }
 
+/* Name of the wheel set currently targeted: one wheel, or all four together */
+static const char *app_target_name(void)
+{
+  return (g_all != 0u) ? "ALL-4" : k_wheel[g_wheel].name;
+}
+
 static void app_print_help(void)
 {
   uart_printf("[A02] keys (single char, no Enter):\r\n");
-  uart_printf("[A02]   1..4 = select wheel LS_F/RS_F/LS_R/RS_R (duty resets to 0)\r\n");
+  uart_printf("[A02]   a = target ALL FOUR wheels together  1..4 = target one wheel\r\n");
+  uart_printf("[A02]   5..8 = invert FWD/REV of wheel 1..4 (car spins instead of driving\r\n");
+  uart_printf("[A02]          straight -> flip the side that turns the wrong way)\r\n");
   uart_printf("[A02]   f / r = direction FWD / REV (PWM forced to 0 first)\r\n");
   uart_printf("[A02]   + / - = duty step 5%%   range 0..%lu%%\r\n",
               (unsigned long)OMNINAV_APP_DUTY_MAX);
@@ -166,7 +177,8 @@ static void app_print_banner(void)
   uart_printf("[A02] safety: boot STBY=0/PWM=0/IN=0 (coast); timeout=%lu ms; duty_max=%lu%%\r\n",
               (unsigned long)OMNINAV_CMD_TIMEOUT_MS, (unsigned long)OMNINAV_APP_DUTY_MAX);
   uart_printf("[A02] wheel : 1=LS_F(PE9/PE7,PE8)  2=RS_F(PE11/PE10,PE12)\r\n");
-  uart_printf("[A02]         3=LS_R(PE13/PD0,PD1) 4=RS_R(PE14/PD8,PD9)\r\n");
+  uart_printf("[A02]         3=LS_R(PE13/PD0,PD1) 4=RS_R(PE14/PD8,PD9)  a=ALL FOUR\r\n");
+  uart_printf("[A02] invert: 5..8 toggle FWD/REV of wheel 1..4 (use if the car spins)\r\n");
   uart_printf("[A02] port  : USART1 debug (single-char); frozen USART2 NOT touched\r\n");
   uart_printf("[A02] pre   : STBY(PE15) must be wired to TB6612, NOT tied to 3.3V\r\n");
   uart_printf("[A02] ==================================================\r\n");
@@ -176,13 +188,22 @@ static void app_print_banner(void)
 static void app_print_status(void)
 {
   uint32_t age;
+  char     inv[5];
+  uint8_t  i;
+
+  for (i = 0u; i < 4u; i++)
+  {
+    inv[i] = (g_inv[i] != 0u) ? (char)('1' + i) : '-';
+  }
+  inv[4] = '\0';
 
   age = HAL_GetTick() - g_last_cmd_tick;
-  uart_printf("[A02] st=%s wheel=%s dir=%s duty=%u%% age=%lu ms last='%c' last_stop=%lu ms\r\n",
+  uart_printf("[A02] st=%s target=%s dir=%s duty=%u%% inv=%s age=%lu ms last='%c' last_stop=%lu ms\r\n",
               app_state_name(),
-              k_wheel[g_wheel].name,
+              app_target_name(),
               (g_fwd != 0u) ? "FWD" : "REV",
               (unsigned)g_duty,
+              inv,
               (unsigned long)age,
               (g_last_cmd != 0) ? g_last_cmd : '-',
               (unsigned long)g_last_revoke_ms);
@@ -222,18 +243,50 @@ static void app_output_armed(void)
   HAL_GPIO_WritePin(GPIOE, APP_STBY_PIN, GPIO_PIN_SET);
 }
 
-/* Running state: only the selected wheel gets direction + duty, the other three are forced to 0 */
+/* Running state: the targeted wheel set gets direction + duty, everything else is 0 */
 static void app_output_running(void)
 {
   const app_wheel_t *w;
   uint32_t ccr;
+  uint8_t  fwd;
+  uint8_t  i;
 
-  w   = &k_wheel[g_wheel];
   ccr = ((uint32_t)g_duty * (APP_PWM_ARR + 1u)) / 100u;
 
   app_pwm_all(0u);        /* direction/start dead-time: drop PWM first */
   app_dir_all_off();
-  if (g_fwd != 0u)
+
+  if (g_all != 0u)
+  {
+    for (i = 0u; i < 4u; i++)
+    {
+      w   = &k_wheel[i];
+      fwd = (g_fwd != 0u) ? 1u : 0u;
+      if (g_inv[i] != 0u)
+      {
+        fwd = (uint8_t)(1u - fwd);
+      }
+      if (fwd != 0u)
+      {
+        HAL_GPIO_WritePin(w->port, w->in1, GPIO_PIN_SET);
+      }
+      else
+      {
+        HAL_GPIO_WritePin(w->port, w->in2, GPIO_PIN_SET);
+      }
+    }
+    HAL_GPIO_WritePin(GPIOE, APP_STBY_PIN, GPIO_PIN_SET);
+    app_pwm_all(ccr);
+    return;
+  }
+
+  w   = &k_wheel[g_wheel];
+  fwd = (g_fwd != 0u) ? 1u : 0u;
+  if (g_inv[g_wheel] != 0u)
+  {
+    fwd = (uint8_t)(1u - fwd);
+  }
+  if (fwd != 0u)
   {
     HAL_GPIO_WritePin(w->port, w->in1, GPIO_PIN_SET);
   }
@@ -254,6 +307,7 @@ static void app_init(void)
   GPIO_InitTypeDef        g  = {0};
   TIM_OC_InitTypeDef      oc = {0};
   TIM_MasterConfigTypeDef mc = {0};
+  uint8_t                 i;
 
   g_state           = APP_ST_DISABLED;
   g_wheel           = 0u;
@@ -263,6 +317,11 @@ static void app_init(void)
   g_last_cmd_tick   = HAL_GetTick();
   g_dir_block_until = 0u;
   g_last_revoke_ms  = 0u;
+  g_all             = 0u;
+  for (i = 0u; i < 4u; i++)
+  {
+    g_inv[i] = 0u;
+  }
 
   /* The AFIO clock must be enabled first, or the remap register cannot be written */
   __HAL_RCC_AFIO_CLK_ENABLE();
@@ -407,7 +466,7 @@ static void app_tick_20ms(uint32_t now)
       g_state = APP_ST_RUNNING;
       app_output_running();
       uart_printf("[A02] state -> RUNNING (%s %s duty=%u%%), keep 'k' every <=%lu ms\r\n",
-                  k_wheel[g_wheel].name,
+                  app_target_name(),
                   (g_fwd != 0u) ? "FWD" : "REV",
                   (unsigned)g_duty,
                   (unsigned long)OMNINAV_CMD_TIMEOUT_MS);
@@ -461,6 +520,7 @@ static void app_handle_cmd(char c)
     case '2':
     case '3':
     case '4':
+      g_all   = 0u;
       g_wheel = (uint8_t)(c - '1');
       g_duty  = 0u;
       if (g_state == APP_ST_RUNNING)
@@ -469,7 +529,41 @@ static void app_handle_cmd(char c)
         app_output_armed();
       }
       g_dir_block_until = now + APP_DIR_SETTLE_MS;
-      uart_printf("[A02] wheel -> %s, duty=0%%, PWM forced 0\r\n", k_wheel[g_wheel].name);
+      uart_printf("[A02] target -> %s (single wheel), duty=0%%, PWM forced 0\r\n",
+                  app_target_name());
+      break;
+
+    case 'a':
+      g_all  = 1u;
+      g_duty = 0u;
+      if (g_state == APP_ST_RUNNING)
+      {
+        g_state = APP_ST_ARMED;
+        app_output_armed();
+      }
+      g_dir_block_until = now + APP_DIR_SETTLE_MS;
+      uart_printf("[A02] target -> ALL FOUR wheels, duty=0%%, PWM forced 0\r\n");
+      break;
+
+    case '5':
+    case '6':
+    case '7':
+    case '8':
+      {
+        uint8_t idx = (uint8_t)(c - '5');
+
+        g_inv[idx] = (g_inv[idx] != 0u) ? 0u : 1u;
+        g_duty     = 0u;
+        if (g_state == APP_ST_RUNNING)
+        {
+          g_state = APP_ST_ARMED;
+          app_output_armed();
+        }
+        g_dir_block_until = now + APP_DIR_SETTLE_MS;
+        uart_printf("[A02] invert[%s] -> %s (1=normal, 0=flipped), duty=0%%\r\n",
+                    k_wheel[idx].name,
+                    (g_inv[idx] != 0u) ? "flipped" : "normal");
+      }
       break;
 
     case 'f':
@@ -610,6 +704,8 @@ void app_single_wheel_run(void)
  *
  *  command      action
  *  1..4        select wheel LS_F/RS_F/LS_R/RS_R (duty reset to 0; when RUNNING, drop to ARMED first)
+ *  a           target all four wheels together (same direction/duty for all; per-wheel invert applies)
+ *  5..8        toggle per-wheel direction invert of wheel 1..4 (fixes a car that spins instead of driving straight)
  *  f / r       direction FWD / REV (PWM to 0 first + 5 ms dead-time, duty reset to 0)
  *  + / -       duty +/-5%, range 0..OMNINAV_APP_DUTY_MAX
  *  g           arm (STBY=1, PWM=0 brake, standing by)
