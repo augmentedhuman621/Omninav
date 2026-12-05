@@ -29,6 +29,8 @@ MOTION_KEYS = {
     "rev": (b"r", "STRAIGHT REV (tail-first)"),
     "spin-left": (b"l", "SPIN-CCW (turn left in place)"),
     "spin-right": (b"c", "SPIN-CW (turn right in place)"),
+    "strafe-left": (b"j", "STRAFE-L (slide toward the car's left)"),
+    "strafe-right": (b"n", "STRAFE-R (slide toward the car's right)"),
 }
 
 

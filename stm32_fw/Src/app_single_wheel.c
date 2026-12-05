@@ -48,7 +48,7 @@
 #define OMNINAV_APP_DUTY_MAX 50u        /* output limit: 50% by default (macro adjustable, A-02 starts conservative) */
 #endif
 
-#define APP_VERSION          "v0.3"   /* v0.3: chassis calibration (right side flipped) + straight/spin modes */
+#define APP_VERSION          "v0.7"   /* v0.7: measured chassis mix tables (yaw on the diagonal rows) + strafe 'j'/'n' */
 #define APP_DUTY_STEP        5u         /* key duty step 5% */
 #define APP_CTRL_PERIOD_MS   20u        /* 20 ms scheduling skeleton */
 #define APP_STATUS_MS        500u       /* periodic status print */
@@ -81,20 +81,24 @@ typedef enum
 /* Chassis motion mode: what the four wheels are asked to do together */
 typedef enum
 {
-  APP_MODE_STRAIGHT = 0, /* all four wheels drive the car nose-first (or tail-first with 'r') */
-  APP_MODE_SPIN_CCW = 1, /* in-place turn to the left  (counter-clockwise seen from above) */
-  APP_MODE_SPIN_CW  = 2  /* in-place turn to the right (clockwise seen from above) */
+  APP_MODE_STRAIGHT     = 0, /* all four wheels drive the car nose-first (or tail-first with 'r') */
+  APP_MODE_SPIN_CCW     = 1, /* in-place turn to the left  (counter-clockwise seen from above) */
+  APP_MODE_SPIN_CW      = 2, /* in-place turn to the right (clockwise seen from above) */
+  APP_MODE_STRAFE_LEFT  = 3, /* slide sideways toward the car's left  (+y) */
+  APP_MODE_STRAFE_RIGHT = 4  /* slide sideways toward the car's right (-y) */
 } app_mode_t;
 
 /* Private variables ---------------------------------------------------------*/
 /*
- * Wheel order, fixed 2026-12-01 (old labels retired; mirror-mounted motors make
- * "same spin direction" == "same side", see 22_总电路连接方案.md 0.1-A):
+ * Wheel order, fixed 2026-12-01 (old labels retired; the four wheels sit at the four
+ * corners, nose = the lidar/camera-bracket end, left = +y; see 22_总电路连接方案.md 0.1-A
+ * and 电路连接/编码器接线交付单.md section 1):
  *   0 LS_F 左旋前 : PWM PE9 (D6)   AIN1 PE7 (D4)  AIN2 PE8 (D5)    #1 A channel
  *   1 RS_F 右旋前 : PWM PE11(D8)   BIN1 PE10(D7)  BIN2 PE12(D9)    #1 B channel
  *   2 LS_R 左旋后 : PWM PE13(D10)  AIN1 PD0 (D2)  AIN2 PD1 (D3)    #2 A channel
  *   3 RS_R 右旋后 : PWM PE14(D11)  BIN1 PD8 (D13) BIN2 PD9 (D14)   #2 B channel
  * This order equals mecanum.h [FL, FR, RL, RR] = [0,1,2,3].
+ * The chassis -> wheel mapping was confirmed one channel at a time on 2026-12-05.
  */
 static const app_wheel_t k_wheel[4] =
 {
@@ -105,15 +109,21 @@ static const app_wheel_t k_wheel[4] =
 };
 
 /*
- * Direction calibration, measured on the real chassis 2026-12-05:
- * the four motors are mounted mirror-image, so "IN1 high" is NOT the same
- * physical rotation on the two sides. With IN1 high the left side rolls the car
- * backward and the right side rolls it forward - which is why an uncalibrated
- * "drive all four" spins in place instead of driving. A straight vehicle-forward
- * command therefore needs IN1 on the left wheels and IN2 on the right wheels.
- * 1 = this wheel's polarity is flipped relative to the left side.
+ * Direction calibration, one channel at a time with the chassis lifted, RAW mode
+ * ("IN1 high, IN2 low"), 2026-12-05. Chassis nose = the lidar/camera-bracket end:
+ *   ch1 LS_F 左旋前 -> rolls BACKWARD (toward the battery end)   => needs flip
+ *   ch2 RS_F 右旋前 -> rolls FORWARD  (toward the lidar end)     => as wired
+ *   ch3 LS_R 左旋后 -> rolls FORWARD                             => as wired
+ *   ch4 RS_R 右旋后 -> rolls BACKWARD                            => needs flip
+ * So "IN1 high" is not one physical direction across the four motors: the front
+ * and rear pairs are mounted with opposite gearbox handedness, and the left/right
+ * members of a pair differ too. The steering sign is purely a wiring/polarity
+ * fact - per 22_总电路连接方案.md and the encoder delivery sheet, a brushed DC
+ * motor only reverses (never burns) when its leads are swapped, and the fix
+ * belongs in firmware, not in the loom.
+ * 1 = flip this wheel when driving it in the "vehicle forward" sense.
  */
-static const uint8_t k_calib_inv[4] = { 0u, 1u, 0u, 1u };
+static const uint8_t k_calib_inv[4] = { 1u, 0u, 0u, 1u };
 
 static TIM_HandleTypeDef htim1_app;
 
@@ -126,7 +136,9 @@ static char        g_last_cmd;           /* last valid command character */
 static uint32_t    g_dir_block_until;    /* direction dead-time: no output before this tick */
 static uint32_t    g_last_revoke_ms;     /* measured latency of the last revoke: last valid cmd -> revoke */
 static uint8_t     g_all;                /* 1 = target is all four wheels, 0 = only g_wheel */
+static uint8_t     g_pair;               /* 0 = none, 1 = pair A (wheels 1+3), 2 = pair B (wheels 2+4) */
 static uint8_t     g_inv[4];             /* per-wheel direction invert: 1 = swap that wheel's FWD/REV */
+static uint8_t     g_raw;                /* 1 = bypass k_calib_inv, drive the raw IN1=high polarity */
 static app_mode_t  g_mode;                /* chassis motion mode, see app_mode_t */
 
 /* External symbols: provided by main.c */
@@ -170,9 +182,17 @@ static const char *app_state_name(void)
   return "RUNNING";
 }
 
-/* Name of the wheel set currently targeted: one wheel, or all four together */
+/* Name of the wheel set currently targeted: one wheel, a diagonal pair, or all four together */
 static const char *app_target_name(void)
 {
+  if (g_pair == 1u)
+  {
+    return "PAIR-A";
+  }
+  if (g_pair == 2u)
+  {
+    return "PAIR-B";
+  }
   return (g_all != 0u) ? "ALL-4" : k_wheel[g_wheel].name;
 }
 
@@ -187,6 +207,14 @@ static const char *app_mode_name(void)
   {
     return "SPIN-CW";
   }
+  if (g_mode == APP_MODE_STRAFE_LEFT)
+  {
+    return "STRAFE-L";
+  }
+  if (g_mode == APP_MODE_STRAFE_RIGHT)
+  {
+    return "STRAFE-R";
+  }
   return (g_fwd != 0u) ? "FWD" : "REV";
 }
 
@@ -194,10 +222,15 @@ static void app_print_help(void)
 {
   uart_printf("[A02] keys (single char, no Enter):\r\n");
   uart_printf("[A02]   a = target ALL FOUR wheels together  1..4 = target one wheel\r\n");
+  uart_printf("[A02]   e = target wheels 1+3 together   t = target wheels 2+4 together\r\n");
+  uart_printf("[A02]          (per-wheel polarity check: drive a same-type pair as a unit)\r\n");
   uart_printf("[A02]   f / r = straight: car nose-first / tail-first (mounting already\r\n");
   uart_printf("[A02]           calibrated in code)   l / c = spin in place left / right\r\n");
+  uart_printf("[A02]   j / n = slide sideways left / right (measured wheel-mix tables)\r\n");
   uart_printf("[A02]   5..8 = emergency invert of wheel 1..4 (only if that one wheel is\r\n");
   uart_printf("[A02]          wired backwards; normal straight/spin driving needs none)\r\n");
+  uart_printf("[A02]   d = toggle calibration RAW/ON ('RAW' = 'f' is really IN1 high,\r\n");
+  uart_printf("[A02]          used to read each wheel's true polarity one by one)\r\n");
   uart_printf("[A02]   + / - = duty step 5%%   range 0..%lu%%\r\n",
               (unsigned long)OMNINAV_APP_DUTY_MAX);
   uart_printf("[A02]   g = arm (STBY=1, PWM=0 brake)   k = heartbeat\r\n");
@@ -218,8 +251,8 @@ static void app_print_banner(void)
               (unsigned long)OMNINAV_CMD_TIMEOUT_MS, (unsigned long)OMNINAV_APP_DUTY_MAX);
   uart_printf("[A02] wheel : 1=LS_F(PE9/PE7,PE8)  2=RS_F(PE11/PE10,PE12)\r\n");
   uart_printf("[A02]         3=LS_R(PE13/PD0,PD1) 4=RS_R(PE14/PD8,PD9)  a=ALL FOUR\r\n");
-  uart_printf("[A02] calib : mirror-mounted motors -> right side polarity flipped in code\r\n");
-  uart_printf("[A02]         5..8 = emergency per-wheel invert only, not needed normally\r\n");
+  uart_printf("[A02] calib : per-wheel polarity from the lifted-chassis run (2026-12-05)\r\n");
+  uart_printf("[A02]         'd' = RAW/ON calibration toggle; RAW drives IN1 high directly\r\n");
   uart_printf("[A02] port  : USART1 debug (single-char); frozen USART2 NOT touched\r\n");
   uart_printf("[A02] pre   : STBY(PE15) must be wired to TB6612, NOT tied to 3.3V\r\n");
   uart_printf("[A02] ==================================================\r\n");
@@ -239,12 +272,13 @@ static void app_print_status(void)
   inv[4] = '\0';
 
   age = HAL_GetTick() - g_last_cmd_tick;
-  uart_printf("[A02] st=%s target=%s dir=%s duty=%u%% inv=%s age=%lu ms last='%c' last_stop=%lu ms\r\n",
+  uart_printf("[A02] st=%s target=%s dir=%s duty=%u%% inv=%s cal=%s age=%lu ms last='%c' last_stop=%lu ms\r\n",
               app_state_name(),
               app_target_name(),
               app_mode_name(),
               (unsigned)g_duty,
               inv,
+              (g_raw != 0u) ? "RAW" : "ON",
               (unsigned long)age,
               (g_last_cmd != 0) ? g_last_cmd : '-',
               (unsigned long)g_last_revoke_ms);
@@ -270,23 +304,42 @@ static void app_dir_all_off(void)
 
 /*
  * What this wheel should physically do: +1 = roll the car forward, -1 = roll it backward.
- * In straight mode all four agree; in spin mode the two sides oppose each other.
+ *
+ * Direction mix, MEASURED on the real chassis 2026-12-05 (ground, 10-15% duty, one
+ * pattern at a time, order [LS_F, RS_F, LS_R, RS_R]):
+ *   { +1, +1, +1, +1 } -> the car drives forward           (straight)
+ *   { +1, -1, +1, -1 } -> the car SLIDES to its right      (the left/right pair pattern)
+ *   { +1, -1, -1, +1 } -> the car TURNS clockwise in place (the diagonal pattern)
+ * These wheels therefore put yaw on the diagonal rows and translation on the
+ * left/right rows: the usual mecanum X-configuration is transposed. The tables below
+ * are the measured truth, not the textbook matrix - re-measure before changing them.
  */
+static const int8_t k_effect_spin_ccw[4]     = { -1, 1, 1, -1 };
+static const int8_t k_effect_spin_cw[4]      = { 1, -1, -1, 1 };
+static const int8_t k_effect_strafe_left[4]  = { -1, 1, -1, 1 };
+static const int8_t k_effect_strafe_right[4] = { 1, -1, 1, -1 };
+
 static int8_t app_wheel_effect(uint8_t i)
 {
-  uint8_t left = (uint8_t)((i == 0u) || (i == 2u));
-
   if (g_all == 0u)
   {
     return (g_fwd != 0u) ? 1 : -1;   /* single-wheel debug: plain FWD/REV, no chassis semantics */
   }
   if (g_mode == APP_MODE_SPIN_CCW)
   {
-    return (left != 0u) ? 1 : -1;    /* left wheels forward, right wheels backward -> turn left */
+    return k_effect_spin_ccw[i];
   }
   if (g_mode == APP_MODE_SPIN_CW)
   {
-    return (left != 0u) ? -1 : 1;    /* left wheels backward, right wheels forward -> turn right */
+    return k_effect_spin_cw[i];
+  }
+  if (g_mode == APP_MODE_STRAFE_LEFT)
+  {
+    return k_effect_strafe_left[i];
+  }
+  if (g_mode == APP_MODE_STRAFE_RIGHT)
+  {
+    return k_effect_strafe_right[i];
   }
   return (g_fwd != 0u) ? 1 : -1;     /* straight */
 }
@@ -304,7 +357,10 @@ static void app_drive_wheel(uint8_t i)
 
   if (k_calib_inv[i] != 0u)
   {
-    in1 = (uint8_t)(1u - in1);
+    if (g_raw == 0u)
+    {
+      in1 = (uint8_t)(1u - in1);
+    }
   }
   if (g_inv[i] != 0u)
   {
@@ -347,6 +403,18 @@ static void app_output_running(void)
   app_pwm_all(0u);        /* direction/start dead-time: drop PWM first */
   app_dir_all_off();
 
+  if (g_pair != 0u)
+  {
+    uint8_t idx = (g_pair == 1u) ? 0u : 1u;   /* pair A starts at wheel 1, pair B at wheel 2 */
+
+    app_drive_wheel(idx);
+    app_drive_wheel((uint8_t)(idx + 2u));
+    HAL_GPIO_WritePin(GPIOE, APP_STBY_PIN, GPIO_PIN_SET);
+    __HAL_TIM_SET_COMPARE(&htim1_app, k_wheel[idx].ch, ccr);
+    __HAL_TIM_SET_COMPARE(&htim1_app, k_wheel[(uint8_t)(idx + 2u)].ch, ccr);
+    return;
+  }
+
   if (g_all != 0u)
   {
     for (i = 0u; i < 4u; i++)
@@ -383,6 +451,8 @@ static void app_init(void)
   g_dir_block_until = 0u;
   g_last_revoke_ms  = 0u;
   g_all             = 0u;
+  g_pair            = 0u;
+  g_raw             = 0u;
   g_mode            = APP_MODE_STRAIGHT;
   for (i = 0u; i < 4u; i++)
   {
@@ -587,6 +657,7 @@ static void app_handle_cmd(char c)
     case '3':
     case '4':
       g_all   = 0u;
+      g_pair  = 0u;
       g_wheel = (uint8_t)(c - '1');
       g_duty  = 0u;
       if (g_state == APP_ST_RUNNING)
@@ -601,6 +672,7 @@ static void app_handle_cmd(char c)
 
     case 'a':
       g_all  = 1u;
+      g_pair = 0u;
       g_duty = 0u;
       if (g_state == APP_ST_RUNNING)
       {
@@ -609,6 +681,34 @@ static void app_handle_cmd(char c)
       }
       g_dir_block_until = now + APP_DIR_SETTLE_MS;
       uart_printf("[A02] target -> ALL FOUR wheels, duty=0%%, PWM forced 0\r\n");
+      break;
+
+    case 'e':
+      g_all  = 0u;
+      g_pair = 1u;
+      g_duty = 0u;
+      if (g_state == APP_ST_RUNNING)
+      {
+        g_state = APP_ST_ARMED;
+        app_output_armed();
+      }
+      g_dir_block_until = now + APP_DIR_SETTLE_MS;
+      uart_printf("[A02] target -> %s = wheels 1+3 (LS_F + LS_R), duty=0%%\r\n",
+                  app_target_name());
+      break;
+
+    case 't':
+      g_all  = 0u;
+      g_pair = 2u;
+      g_duty = 0u;
+      if (g_state == APP_ST_RUNNING)
+      {
+        g_state = APP_ST_ARMED;
+        app_output_armed();
+      }
+      g_dir_block_until = now + APP_DIR_SETTLE_MS;
+      uart_printf("[A02] target -> %s = wheels 2+4 (RS_F + RS_R), duty=0%%\r\n",
+                  app_target_name());
       break;
 
     case '5':
@@ -630,6 +730,20 @@ static void app_handle_cmd(char c)
                     k_wheel[idx].name,
                     (g_inv[idx] != 0u) ? "flipped" : "normal");
       }
+      break;
+
+    case 'd':
+      if (g_state == APP_ST_RUNNING)
+      {
+        g_state = APP_ST_ARMED;
+        app_output_armed();
+      }
+      g_raw             = (g_raw != 0u) ? 0u : 1u;
+      g_duty            = 0u;
+      g_dir_block_until = now + APP_DIR_SETTLE_MS;
+      uart_printf("[A02] calibration -> %s, duty=0%%\r\n",
+                  (g_raw != 0u) ? "RAW (k_calib_inv bypassed: 'f' really is IN1 high)"
+                                : "ON (chassis calibration applied)");
       break;
 
     case 'f':
@@ -660,6 +774,22 @@ static void app_handle_cmd(char c)
       g_duty            = 0u;
       g_dir_block_until = now + APP_DIR_SETTLE_MS;
       uart_printf("[A02] mode -> %s (in-place), duty=0%%, %lu ms dead-time after PWM=0\r\n",
+                  app_mode_name(),
+                  (unsigned long)APP_DIR_SETTLE_MS);
+      break;
+
+    case 'j':
+    case 'n':
+      if (g_state == APP_ST_RUNNING)
+      {
+        g_state = APP_ST_ARMED;
+        app_output_armed();
+      }
+      g_mode            = (c == 'j') ? APP_MODE_STRAFE_LEFT : APP_MODE_STRAFE_RIGHT;
+      g_fwd             = 1u;
+      g_duty            = 0u;
+      g_dir_block_until = now + APP_DIR_SETTLE_MS;
+      uart_printf("[A02] mode -> %s (sideways), duty=0%%, %lu ms dead-time after PWM=0\r\n",
                   app_mode_name(),
                   (unsigned long)APP_DIR_SETTLE_MS);
       break;
@@ -788,9 +918,13 @@ void app_single_wheel_run(void)
  *  command      action
  *  1..4        select wheel LS_F/RS_F/LS_R/RS_R (duty reset to 0; when RUNNING, drop to ARMED first)
  *  a           target all four wheels together (chassis modes below; per-wheel invert still applies)
- *  f / r       straight mode: car nose-first / tail-first (right side polarity is calibrated in code)
+ *  e / t       target a same-type pair as a unit: e = wheels 1+3, t = wheels 2+4
+ *  f / r       straight mode: car nose-first / tail-first (per-wheel polarity is calibrated in code)
  *  l / c       spin in place: left (counter-clockwise) / right (clockwise), at the current duty
+ *  j / n       slide sideways: left (+y) / right (-y), at the current duty
  *  5..8        emergency per-wheel direction invert of wheel 1..4 (only for a mis-wired wheel)
+ *  d           toggle calibration RAW/ON; RAW bypasses k_calib_inv so 'f' drives IN1 high
+ *              directly, which is how each wheel's true polarity is measured by hand
  *  + / -       duty +/-5%, range 0..OMNINAV_APP_DUTY_MAX
  *  g           arm (STBY=1, PWM=0 brake, standing by)
  *  k           heartbeat; while RUNNING at least one valid command every <= 200 ms
