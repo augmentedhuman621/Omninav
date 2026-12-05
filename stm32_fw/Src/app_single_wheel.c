@@ -26,6 +26,12 @@
   *  4 PWM channels + 8 direction pins. v0.2 added the all-four-wheel target; v0.3
   *  bakes in the mirror-mount direction calibration and adds straight/spin modes,
   *  so 'f' now means "the car drives nose-first" without any manual inverting.
+  *  v0.4/v0.5 added the RAW calibration toggle and the same-type pair target, which
+  *  is how each channel's true polarity was measured. v0.6 bakes in the measured
+  *  per-channel polarity; v0.7 replaces the textbook mecanum matrix with the measured
+  *  one (this chassis has yaw on the diagonal rows, translation on the left/right
+  *  rows) and adds 'j'/'n' strafing. v0.8 adds the four quadrature encoders
+  *  (TIM2/TIM3/TIM4/TIM8, 20 ms poll of CNT, 16-bit wrap folded) and 'i'/'o'/'y'.
   *
   *  Minimum stop path (must hold before the first non-zero output):
   *      DISABLED (STBY=0) is the power-up default; timeout / 's' / any fault returns
@@ -48,12 +54,22 @@
 #define OMNINAV_APP_DUTY_MAX 50u        /* output limit: 50% by default (macro adjustable, A-02 starts conservative) */
 #endif
 
-#define APP_VERSION          "v0.7"   /* v0.7: measured chassis mix tables (yaw on the diagonal rows) + strafe 'j'/'n' */
+#define APP_VERSION          "v0.8"   /* v0.8: four quadrature encoders readable on the console ('i'/'o'/'y') */
 #define APP_DUTY_STEP        5u         /* key duty step 5% */
 #define APP_CTRL_PERIOD_MS   20u        /* 20 ms scheduling skeleton */
 #define APP_STATUS_MS        500u       /* periodic status print */
 #define APP_PWM_ARR          3599u      /* 72MHz/(0+1)/(3599+1) = 20.000 kHz, same as bench.c */
 #define APP_DIR_SETTLE_MS    5u         /* direction dead-time: output only after 5 ms of PWM=0 */
+
+/* Encoder readout (A-02 v0.8). Timer/pin assignment follows
+ * 电路连接/编码器接线交付单.md section 2:
+ *   LS_F PA0/PA1 = TIM2_CH1/CH2 (no remap)   RS_F PB4/PB5 = TIM3_CH1/CH2 (partial remap)
+ *   LS_R PD12/PD13 = TIM4_CH1/CH2 (full remap) RS_R PC6/PC7 = TIM8_CH1/CH2 (no remap)
+ * The counter is 16-bit, so it is polled every 20 ms and the signed delta is folded
+ * into a 32-bit accumulator; no interrupt is used and no encoder flag is touched. */
+#define APP_ENC_POLL_MS      20u        /* 20 ms poll, same cadence as the speed loop of plan A-3 */
+#define APP_ENC_PRINT_MS     500u       /* periodic counter print */
+#define APP_ENC_IC_FILTER    4u         /* input filter (N=4 samples at f_DTS/2): suppresses brush noise */
 
 /* Direction pins and PWM pins (06 section 5.1.1 TFT_LCD silkscreen table; always trust the silkscreen, never count holes) */
 #define APP_DIR_PINS_E      ((uint16_t)(GPIO_PIN_7 | GPIO_PIN_8 | GPIO_PIN_10 | GPIO_PIN_12))
@@ -140,6 +156,12 @@ static uint8_t     g_pair;               /* 0 = none, 1 = pair A (wheels 1+3), 2
 static uint8_t     g_inv[4];             /* per-wheel direction invert: 1 = swap that wheel's FWD/REV */
 static uint8_t     g_raw;                /* 1 = bypass k_calib_inv, drive the raw IN1=high polarity */
 static app_mode_t  g_mode;                /* chassis motion mode, see app_mode_t */
+static TIM_HandleTypeDef htim_enc[4];     /* 0..3 = LS_F/RS_F/LS_R/RS_R encoder timers */
+static uint16_t    g_enc_last[4];         /* last raw 16-bit CNT sample */
+static int32_t     g_enc_count[4];        /* signed counts accumulated since the last 'y' */
+static uint8_t     g_enc_print;           /* 1 = print all four counters every APP_ENC_PRINT_MS */
+static uint32_t    g_enc_poll_tick;       /* last 20 ms encoder poll */
+static uint32_t    g_enc_print_tick;      /* last periodic counter print */
 
 /* External symbols: provided by main.c */
 extern UART_HandleTypeDef huart1;
@@ -147,6 +169,10 @@ extern void uart_printf(const char *fmt, ...);
 
 /* Private function prototypes ------------------------------------------------*/
 static void app_init(void);
+static void app_encoder_init(void);
+static void app_encoder_poll(uint32_t now);
+static void app_encoder_print(void);
+static void app_encoder_zero(void);
 static void app_print_banner(void);
 static void app_print_help(void);
 static void app_print_status(void);
@@ -236,6 +262,11 @@ static void app_print_help(void)
   uart_printf("[A02]   g = arm (STBY=1, PWM=0 brake)   k = heartbeat\r\n");
   uart_printf("[A02]   b = brake (STBY=1, PWM=0)   s = stop -> DISABLED (STBY=0)\r\n");
   uart_printf("[A02]   p = status   ? = this help\r\n");
+  uart_printf("[A02] enc : i = print the four encoder counters now   y = zero them\r\n");
+  uart_printf("[A02]       o = toggle a %lu ms periodic counter print\r\n",
+              (unsigned long)APP_ENC_PRINT_MS);
+  uart_printf("[A02]       TIM2=LS_F(PA0/PA1) TIM3=RS_F(PB4/PB5) TIM4=LS_R(PD12/PD13)\r\n");
+  uart_printf("[A02]       TIM8=RS_R(PC6/PC7); 20 ms poll, 16-bit wrap folded\r\n");
   uart_printf("[A02] run : '+' to 10..20%% -> 'g' -> send 'k' every <=100 ms\r\n");
   uart_printf("[A02] stop: stop sending 'k' -> output revoked within %lu ms\r\n",
               (unsigned long)OMNINAV_CMD_TIMEOUT_MS);
@@ -253,6 +284,9 @@ static void app_print_banner(void)
   uart_printf("[A02]         3=LS_R(PE13/PD0,PD1) 4=RS_R(PE14/PD8,PD9)  a=ALL FOUR\r\n");
   uart_printf("[A02] calib : per-wheel polarity from the lifted-chassis run (2026-12-05)\r\n");
   uart_printf("[A02]         'd' = RAW/ON calibration toggle; RAW drives IN1 high directly\r\n");
+  uart_printf("[A02] enc   : TIM2/TIM3/TIM4/TIM8 = LS_F/RS_F/LS_R/RS_R, 20 ms poll\r\n");
+  uart_printf("[A02]         'i' print  'y' zero  'o' periodic print every %lu ms\r\n",
+              (unsigned long)APP_ENC_PRINT_MS);
   uart_printf("[A02] port  : USART1 debug (single-char); frozen USART2 NOT touched\r\n");
   uart_printf("[A02] pre   : STBY(PE15) must be wired to TB6612, NOT tied to 3.3V\r\n");
   uart_printf("[A02] ==================================================\r\n");
@@ -521,6 +555,131 @@ static void app_init(void)
 
   /* Explicitly return to the safe state: STBY=0 / PWM=0 / IN=0 */
   app_output_disabled();
+
+  /* Encoders last: they only read pins, so they cannot disturb the motor config */
+  app_encoder_init();
+}
+
+/* ==========================================================================
+ *  Quadrature encoders (A-02 v0.8): read-only, 20 ms poll, 16-bit wrap folded.
+ *  Pin/timer map is the one in 电路连接/编码器接线交付单.md section 2; the wheels are
+ *  indexed exactly like k_wheel[] so a later PID can use one index everywhere.
+ * ========================================================================== */
+
+static void app_encoder_init(void)
+{
+  GPIO_InitTypeDef        gpio = {0};
+  TIM_Encoder_InitTypeDef enc  = {0};
+  TIM_TypeDef            *inst[4] = { TIM2, TIM3, TIM4, TIM8 };
+  uint8_t                 i;
+
+  __HAL_RCC_GPIOA_CLK_ENABLE();
+  __HAL_RCC_GPIOB_CLK_ENABLE();
+  __HAL_RCC_GPIOC_CLK_ENABLE();
+  __HAL_RCC_TIM2_CLK_ENABLE();
+  __HAL_RCC_TIM3_CLK_ENABLE();
+  __HAL_RCC_TIM4_CLK_ENABLE();
+  __HAL_RCC_TIM8_CLK_ENABLE();
+
+  /* PB4 is NJTRST: keep SWD (ST-Link still works) but release the JTAG pins,
+   * otherwise the RS_F encoder channel never reaches TIM3 */
+  __HAL_AFIO_REMAP_SWJ_NOJTAG();
+
+  gpio.Mode  = GPIO_MODE_INPUT;
+  gpio.Pull  = GPIO_NOPULL;          /* the encoder already carries its own shaping pull-ups */
+  gpio.Speed = GPIO_SPEED_FREQ_HIGH;
+
+  /* LS_F: PA0/PA1 = TIM2_CH1/CH2, no remap. PA0 is also KEY_UP with a 10k pull-down */
+  gpio.Pin = (uint16_t)(GPIO_PIN_0 | GPIO_PIN_1);
+  HAL_GPIO_Init(GPIOA, &gpio);
+
+  /* RS_F: PB4/PB5 = TIM3_CH1/CH2, partial remap. PB5 is LED0 on the Elite board, so
+   * LED0 stops working while the encoder is connected (expected, documented) */
+  __HAL_AFIO_REMAP_TIM3_PARTIAL();
+  gpio.Pin = (uint16_t)(GPIO_PIN_4 | GPIO_PIN_5);
+  HAL_GPIO_Init(GPIOB, &gpio);
+
+  /* LS_R: PD12/PD13 = TIM4_CH1/CH2, full remap */
+  __HAL_AFIO_REMAP_TIM4_ENABLE();
+  gpio.Pin = (uint16_t)(GPIO_PIN_12 | GPIO_PIN_13);
+  HAL_GPIO_Init(GPIOD, &gpio);
+
+  /* RS_R: PC6/PC7 = TIM8_CH1/CH2, no remap */
+  gpio.Pin = (uint16_t)(GPIO_PIN_6 | GPIO_PIN_7);
+  HAL_GPIO_Init(GPIOC, &gpio);
+
+  enc.EncoderMode  = TIM_ENCODERMODE_TI12;
+  enc.IC1Polarity  = TIM_ICPOLARITY_RISING;
+  enc.IC1Selection = TIM_ICSELECTION_DIRECTTI;
+  enc.IC1Prescaler = TIM_ICPSC_DIV1;
+  enc.IC1Filter    = APP_ENC_IC_FILTER;
+  enc.IC2Polarity  = TIM_ICPOLARITY_RISING;
+  enc.IC2Selection = TIM_ICSELECTION_DIRECTTI;
+  enc.IC2Prescaler = TIM_ICPSC_DIV1;
+  enc.IC2Filter    = APP_ENC_IC_FILTER;
+
+  for (i = 0u; i < 4u; i++)
+  {
+    htim_enc[i].Instance               = inst[i];
+    htim_enc[i].Init.Prescaler         = 0u;
+    htim_enc[i].Init.CounterMode       = TIM_COUNTERMODE_UP;
+    htim_enc[i].Init.Period            = 0xFFFFu;   /* full 16-bit range: never overflows before the poll */
+    htim_enc[i].Init.ClockDivision     = TIM_CLOCKDIVISION_DIV1;
+    htim_enc[i].Init.RepetitionCounter = 0u;
+    htim_enc[i].Init.AutoReloadPreload = TIM_AUTORELOAD_PRELOAD_DISABLE;
+    (void)HAL_TIM_Encoder_Init(&htim_enc[i], &enc);
+    (void)HAL_TIM_Encoder_Start(&htim_enc[i], TIM_CHANNEL_ALL);
+
+    g_enc_last[i]  = (uint16_t)__HAL_TIM_GET_COUNTER(&htim_enc[i]);
+    g_enc_count[i] = 0;
+  }
+
+  g_enc_print      = 0u;
+  g_enc_poll_tick  = HAL_GetTick();
+  g_enc_print_tick = g_enc_poll_tick;
+}
+
+static void app_encoder_poll(uint32_t now)
+{
+  uint8_t  i;
+  uint16_t raw;
+  int16_t  delta;
+
+  if ((uint32_t)(now - g_enc_poll_tick) < APP_ENC_POLL_MS)
+  {
+    return;
+  }
+  g_enc_poll_tick = now;
+
+  for (i = 0u; i < 4u; i++)
+  {
+    raw            = (uint16_t)__HAL_TIM_GET_COUNTER(&htim_enc[i]);
+    /* unsigned 16-bit subtraction then a signed cast: correct across the wrap */
+    delta          = (int16_t)(uint16_t)(raw - g_enc_last[i]);
+    g_enc_last[i]  = raw;
+    g_enc_count[i] = g_enc_count[i] + (int32_t)delta;
+  }
+}
+
+static void app_encoder_print(void)
+{
+  uart_printf("[A02] enc LS_F=%ld RS_F=%ld LS_R=%ld RS_R=%ld (counts since last 'y')\r\n",
+              (long)g_enc_count[0],
+              (long)g_enc_count[1],
+              (long)g_enc_count[2],
+              (long)g_enc_count[3]);
+}
+
+static void app_encoder_zero(void)
+{
+  uint8_t i;
+
+  for (i = 0u; i < 4u; i++)
+  {
+    /* Re-read before clearing so the counts of the last poll are not lost or double counted */
+    g_enc_last[i]  = (uint16_t)__HAL_TIM_GET_COUNTER(&htim_enc[i]);
+    g_enc_count[i] = 0;
+  }
 }
 
 /* ==========================================================================
@@ -857,6 +1016,23 @@ static void app_handle_cmd(char c)
       app_print_status();
       break;
 
+    case 'i':
+      app_encoder_print();
+      break;
+
+    case 'y':
+      app_encoder_zero();
+      uart_printf("[A02] enc counters zeroed (all four)\r\n");
+      break;
+
+    case 'o':
+      g_enc_print      = (g_enc_print != 0u) ? 0u : 1u;
+      g_enc_print_tick = now;
+      uart_printf("[A02] enc periodic print -> %s (every %lu ms)\r\n",
+                  (g_enc_print != 0u) ? "ON" : "OFF",
+                  (unsigned long)APP_ENC_PRINT_MS);
+      break;
+
     case '?':
       app_print_help();
       break;
@@ -892,6 +1068,13 @@ void app_single_wheel_run(void)
     }
 
     now = HAL_GetTick();
+
+    app_encoder_poll(now);
+    if ((g_enc_print != 0u) && ((uint32_t)(now - g_enc_print_tick) >= APP_ENC_PRINT_MS))
+    {
+      g_enc_print_tick = now;
+      app_encoder_print();
+    }
 
     if ((now - t_ctrl) >= APP_CTRL_PERIOD_MS)
     {
@@ -931,6 +1114,14 @@ void app_single_wheel_run(void)
  *  b           brake (STBY=1, PWM=0, short-circuit brake)
  *  s           stop -> DISABLED (STBY=0, PWM=0, high-Z coast)
  *  p / ?       print status / help
+ *  i           print the four encoder counters (counts since the last 'y')
+ *  y           zero the four encoder counters
+ *  o           toggle the 500 ms periodic encoder counter print
+ *
+ *  Encoders: TIM2=LS_F(PA0/PA1) TIM3=RS_F(PB4/PB5, partial remap)
+ *            TIM4=LS_R(PD12/PD13, full remap) TIM8=RS_R(PC6/PC7)
+ *            quadrature TI12, 20 ms poll, 16-bit wrap folded into int32.
+ *            JTAG is disabled and SWD kept, otherwise PB4 stays reserved.
  *
  *  State machine: DISABLED --g--> ARMED --duty>0 and heartbeat fresh--> RUNNING
  *                 RUNNING --timeout--> DISABLED (latched, needs 'g' to re-enable)
