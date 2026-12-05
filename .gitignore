@@ -23,6 +23,7 @@ __pycache__/
 *.lnp
 *.htm
 stm32_fw/MDK-ARM/Objects/
+stm32_fw/MDK-ARM/*.uvguix.*
 
 # 说明：build_*.log、flash_*.log、_probe/*.log 是验收证据，保留入库
 

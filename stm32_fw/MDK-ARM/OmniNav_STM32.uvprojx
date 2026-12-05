@@ -10,14 +10,14 @@
       <TargetName>OmniNav_STM32</TargetName>
       <ToolsetNumber>0x4</ToolsetNumber>
       <ToolsetName>ARM-ADS</ToolsetName>
-      <pCCUsed>5060750::V5.06 update 6 (build 750)::ARMCC</pCCUsed>
+      <pCCUsed>6160000::V6.16::ARMCLANG</pCCUsed>
       <uAC6>1</uAC6>
       <TargetOption>
         <TargetCommonOption>
           <Device>STM32F103ZE</Device>
           <Vendor>STMicroelectronics</Vendor>
           <PackID>Keil.STM32F1xx_DFP.2.4.1</PackID>
-          <PackURL>http://www.keil.com/pack/</PackURL>
+          <PackURL>https://www.keil.com/pack/</PackURL>
           <Cpu>IRAM(0x20000000,0x10000) IROM(0x08000000,0x80000) CPUTYPE("Cortex-M3") CLOCK(12000000) ELITTLE</Cpu>
           <FlashUtilSpec></FlashUtilSpec>
           <StartupFile></StartupFile>
@@ -336,7 +336,8 @@
             <v6WtE>0</v6WtE>
             <v6Rtti>0</v6Rtti>
             <VariousControls>
-              <MiscControls>-std=gnu99</MiscControls>            <Define>USE_HAL_DRIVER,STM32F103xE</Define>
+              <MiscControls>-std=gnu99</MiscControls>
+              <Define>USE_HAL_DRIVER,STM32F103xE,OMNINAV_APP_SINGLE_WHEEL=1</Define>
               <Undefine></Undefine>
               <IncludePath>../Inc;../../firmware_core/include;C:/Users/ASUS/STM32Cube/Repository/STM32Cube_FW_F1_V1.8.7/Drivers/CMSIS/Device/ST/STM32F1xx/Include;C:/Users/ASUS/STM32Cube/Repository/STM32Cube_FW_F1_V1.8.7/Drivers/CMSIS/Include;C:/Users/ASUS/STM32Cube/Repository/STM32Cube_FW_F1_V1.8.7/Drivers/STM32F1xx_HAL_Driver/Inc</IncludePath>
             </VariousControls>
@@ -378,7 +379,42 @@
           </LDads>
         </TargetArmAds>
       </TargetOption>
-      <Groups><Group><GroupName>firmware_core</GroupName><Files><File><FileName>mecanum.c</FileName><FileType>1</FileType><FilePath>../../firmware_core/src/mecanum.c</FilePath></File><File><FileName>pid.c</FileName><FileType>1</FileType><FilePath>../../firmware_core/src/pid.c</FilePath></File><File><FileName>odom.c</FileName><FileType>1</FileType><FilePath>../../firmware_core/src/odom.c</FilePath></File><File><FileName>fixedpoint.c</FileName><FileType>1</FileType><FilePath>../../firmware_core/src/fixedpoint.c</FilePath></File><File><FileName>protocol.c</FileName><FileType>1</FileType><FilePath>../../firmware_core/src/protocol.c</FilePath></File><File><FileName>core_selftest.c</FileName><FileType>1</FileType><FilePath>../Src/core_selftest.c</FilePath></File></Files></Group>
+      <Groups>
+        <Group>
+          <GroupName>firmware_core</GroupName>
+          <Files>
+            <File>
+              <FileName>mecanum.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>../../firmware_core/src/mecanum.c</FilePath>
+            </File>
+            <File>
+              <FileName>pid.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>../../firmware_core/src/pid.c</FilePath>
+            </File>
+            <File>
+              <FileName>odom.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>../../firmware_core/src/odom.c</FilePath>
+            </File>
+            <File>
+              <FileName>fixedpoint.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>../../firmware_core/src/fixedpoint.c</FilePath>
+            </File>
+            <File>
+              <FileName>protocol.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>../../firmware_core/src/protocol.c</FilePath>
+            </File>
+            <File>
+              <FileName>core_selftest.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>../Src/core_selftest.c</FilePath>
+            </File>
+          </Files>
+        </Group>
         <Group>
           <GroupName>Drivers/CMSIS</GroupName>
           <Files>
@@ -389,7 +425,6 @@
             </File>
           </Files>
         </Group>
-        
         <Group>
           <GroupName>Example/User</GroupName>
           <Files>
@@ -445,7 +480,6 @@
             </File>
           </Files>
         </Group>
-        
         <Group>
           <GroupName>Drivers/STM32F1xx_HAL_Driver</GroupName>
           <Files>
@@ -671,7 +705,6 @@
         </Group>
       </Groups>
     </Target>
-    
   </Targets>
 
   <RTE>
