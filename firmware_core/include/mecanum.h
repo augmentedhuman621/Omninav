@@ -104,22 +104,30 @@ extern "C" {
 #define MECANUM_WHEEL_COUNT 4
 
 /*
- * Wheel naming, fixed 2026-12-01 (Chinese names are authoritative in the docs:
- * 22_总电路连接方案.md section 0.1-A). Left/right is a GROUPING label, not an
- * instantaneous rotation direction: pick one wheel as the baseline ("left-spin
- * front"), the wheel turning the SAME way is "left-spin rear", the other pair
- * is "right-spin front / right-spin rear". Mirror-mounted motors make
- * "same spin direction" == "same side", so the two notions agree.
+ * Wheel naming.
  *
- *   WHEEL_LS_F (左旋前) = FL = 0    WHEEL_LS_R (左旋后) = RL = 2
- *   WHEEL_RS_F (右旋前) = FR = 1    WHEEL_RS_R (右旋后) = RR = 3
+ * The core only knows geometric indices, because the kinematics matrix is written in
+ * terms of wheel POSITION: FL/FR form the front axle, RL/RR the rear axle.
  *
- * Old labels M1..M4 are retired: M1=左旋前, M2=右旋前, M3=左旋后, M4=右旋后.
+ * The four motor CHANNELS of the real chassis are numbered by ROTATION GROUP on the
+ * delivery sheet (left-spin / right-spin, each in a front and a rear variant:
+ * LS_F, LS_R, RS_F, RS_R). A mecanum chassis is built X-style, so the two wheels that
+ * share a rotation group sit on a DIAGONAL, not on one side:
+ *
+ *   WHEEL_LS_F (front-left)  = FL = 0    <- channel 0
+ *   WHEEL_RS_F (front-right) = FR = 1    <- channel 1
+ *   WHEEL_LS_R (rear-right)  = RR = 3    <- channel 2
+ *   WHEEL_RS_R (rear-left)   = RL = 2    <- channel 3
+ *
+ * The channel -> geometric index mapping lives in the firmware
+ * (stm32_fw/Src/app_single_wheel.c, k_core_of_chan[]), because it is a property of the
+ * wiring, not of the kinematics. Never read a position out of the "LS_" / "RS_" prefix:
+ * the "left-spin" group owns the front-left AND the rear-right wheel on this chassis.
  */
-#define WHEEL_LS_F MECANUM_FL /* left-spin front */
-#define WHEEL_LS_R MECANUM_RL /* left-spin rear  */
-#define WHEEL_RS_F MECANUM_FR /* right-spin front */
-#define WHEEL_RS_R MECANUM_RR /* right-spin rear  */
+#define WHEEL_LS_F MECANUM_FL /* left-spin group,  front-left  */
+#define WHEEL_RS_F MECANUM_FR /* right-spin group, front-right */
+#define WHEEL_LS_R MECANUM_RR /* left-spin group,  rear-right  */
+#define WHEEL_RS_R MECANUM_RL /* right-spin group, rear-left   */
 
 /* ------------------------------------------------------------------ */
 /* Data types                                                          */

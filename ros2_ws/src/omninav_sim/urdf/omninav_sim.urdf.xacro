@@ -257,10 +257,14 @@
     </joint>
   </xacro:macro>
 
+  <!-- Wheels are built X-style (verified on the real chassis 2026-12-06: a spin
+       command rotates in place, a strafe command translates sideways), so the two
+       wheels that share a rotation group / mesh sit on a DIAGONAL: front-left + rear-right
+       use wheel_left.stl, front-right + rear-left use wheel_right.stl. -->
   <xacro:wheel name="fl" x="${ wheelbase/2}" y="${ track/2}" side="left"/>
   <xacro:wheel name="fr" x="${ wheelbase/2}" y="${-track/2}" side="right"/>
-  <xacro:wheel name="rl" x="${-wheelbase/2}" y="${ track/2}" side="left"/>
-  <xacro:wheel name="rr" x="${-wheelbase/2}" y="${-track/2}" side="right"/>
+  <xacro:wheel name="rl" x="${-wheelbase/2}" y="${ track/2}" side="right"/>
+  <xacro:wheel name="rr" x="${-wheelbase/2}" y="${-track/2}" side="left"/>
 
   <!-- ==================== 2D lidar (front centre of the deck) ==================== -->
   <link name="lidar_link">

@@ -1,28 +1,32 @@
-﻿# =============================================================================
+# =============================================================================
 #  dismiss_stlink_popup.ps1
-#  用途：无人值守地关掉 Keil 每次连 ST-Link 时弹的
-#        「ST-LINK Firmware Upgrade / Old ST-LINK firmware detected.」模态窗。
+#  Purpose: unattended dismissal of the modal dialog Keil shows every time it
+#           connects to the ST-Link:
+#           "ST-LINK Firmware Upgrade / Old ST-LINK firmware detected."
 #
-#  行为：只点 No（= 拒绝升级），绝不去碰 Yes。
-#        ★ 千万不要把这里改成点 Yes —— 克隆版 ST-Link 升级失败会变砖。
+#  Behaviour: only click No (= refuse the upgrade), never Yes.
+#           NEVER change this to click Yes -- a failed upgrade bricks clone ST-Links.
 #
-#  用法：powershell.exe -NoProfile -ExecutionPolicy Bypass -File dismiss_stlink_popup.ps1 -Seconds 180
+#  Usage: powershell.exe -NoProfile -ExecutionPolicy Bypass -File dismiss_stlink_popup.ps1 -Seconds 180
 #
-#  背景：这个弹窗会挡住 UV4 -f（烧录）直到有人点 No（实测卡 85 秒）。
-#        UV4 -r（编译）不碰仿真器，所以不受影响。
+#  Background: that dialog blocks UV4 -f (flashing) until somebody clicks No
+#              (measured: 85 s stuck). UV4 -r (build) does not touch the probe,
+#              so it is unaffected.
 #
-#  ★★ 2026-10-07 修正（核心-link-dev 实测发现的真 bug）：
-#     旧版用  Get-Process | Where-Object { $_.MainWindowHandle -ne 0 }
-#     去枚举窗口 —— 但**这个弹窗属于 headless 的 UV4.exe 自己**，而 headless
-#     UV4 的 MainWindowHandle 是 0，于是永远枚举不到它，脚本形同虚设
-#     （5 次烧录里 4 次被弹窗卡死）。
-#     现在改成 EnumWindows 枚举**所有**顶级窗口，完全不依赖进程信息。
-#     另：同一个 UV4 进程还有第二个隐藏的 #32770 窗（"Find Trace"，
-#     里面没有 No 按钮），所以必须按标题含 ST-LINK + 真有 No 按钮 双重筛选。
+#  2026-10-07 fix (real bug found by the core-link-dev run):
+#     The old version enumerated windows with
+#         Get-Process | Where-Object { $_.MainWindowHandle -ne 0 }
+#     but the dialog belongs to the HEADLESS UV4.exe itself and a headless UV4 has
+#     MainWindowHandle = 0, so the dialog was never enumerated and the script was
+#     useless (4 of 5 flashes hung on the dialog).
+#     It now uses EnumWindows over ALL top-level windows, independent of processes.
+#     Note: the same UV4 process also owns a second hidden #32770 window
+#     ("Find Trace", no No button), hence the double filter: title contains
+#     ST-LINK AND a real No button exists.
 # =============================================================================
 param(
-    [int]$Seconds = 180,          # 监视多久
-    [int]$PollMs   = 250,         # 轮询间隔
+    [int]$Seconds = 180,          # how long to watch
+    [int]$PollMs   = 250,         # poll interval
     [switch]$Quiet
 )
 
@@ -60,13 +64,13 @@ public class W32Popup {
 
 $BM_CLICK = 0x00F5
 
-# --- 只点 No 的核心逻辑 -------------------------------------------------
+# --- core logic: click No only ----------------------------------------
 function Invoke-DismissOnce {
     param([switch]$Verbose2)
     $script:killed = 0
     $tops = New-Object System.Collections.ArrayList
 
-    # ★ 关键修正：EnumWindows 枚举**所有**顶级窗口，不看进程
+    # Key fix: EnumWindows lists ALL top-level windows, no process lookup involved.
     $cbTop = [W32Popup+EnumProc]{
         param($h, $lp)
         if ([W32Popup]::Cls($h) -eq '#32770') { $null = $script:tops.Add($h) }
@@ -79,7 +83,7 @@ function Invoke-DismissOnce {
         $title = [W32Popup]::Text($h)
         if ($title -notmatch 'ST-?LINK') { continue }
 
-        # 在子窗口里找文本为 No / &No 的按钮
+        # Look for a child button whose text is No / &No.
         $script:btnNo = [IntPtr]::Zero
         $cbChild = [W32Popup+EnumProc]{
             param($child, $lp)
@@ -92,13 +96,13 @@ function Invoke-DismissOnce {
         if ($script:btnNo -ne [IntPtr]::Zero) {
             $null = [W32Popup]::SendMessage($script:btnNo, $BM_CLICK, [IntPtr]::Zero, [IntPtr]::Zero)
             $script:killed++
-            if (-not $Quiet) { "   [dismiss] 已自动点 No：`"$title`"  hwnd=$h  (第 $script:killed 次)" }
+            if (-not $Quiet) { "   [dismiss] clicked No: `"$title`"  hwnd=$h  (#$script:killed)" }
         }
     }
     return $script:killed
 }
 
-if (-not $Quiet) { "   [dismiss] 开始监视 $Seconds 秒（弹窗出现即点 No）" }
+if (-not $Quiet) { "   [dismiss] watching for $Seconds s (click No whenever the dialog appears)" }
 
 $total = 0
 $deadline = (Get-Date).AddSeconds($Seconds)
@@ -107,5 +111,5 @@ while ((Get-Date) -lt $deadline) {
     Start-Sleep -Milliseconds $PollMs
 }
 
-if (-not $Quiet) { "   [dismiss] 监视结束，共关掉 $total 个弹窗" }
+if (-not $Quiet) { "   [dismiss] watch finished, dismissed $total dialog(s)" }
 exit 0

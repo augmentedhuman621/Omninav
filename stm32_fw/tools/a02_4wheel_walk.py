@@ -1,6 +1,8 @@
 """A-02 four-wheel walk (run AFTER flashing OMNINAV_APP_SINGLE_WHEEL=1).
 
-For each wheel 1..4 (LS_F, RS_F, LS_R, RS_R):
+For each wheel 1..4 = LS_F(front-left), RS_F(front-right), LS_R(rear-right),
+RS_R(rear-left) -- the channels are numbered by rotation group, so the two rear
+channels are crossed with respect to left/right on this X chassis:
     select wheel -> 'f' (FWD) -> '++' (duty 10%) -> 'g' (arm) -> hold 2.5 s -> 's'
 A 'k' heartbeat is written every 100 ms in the same loop, because the A-02
 firmware revokes the output when no valid character arrives within 200 ms.
@@ -16,7 +18,7 @@ import time
 import serial
 
 PORT = "COM6"
-WHEELS = [(b"1", "LS_F left-front"), (b"2", "RS_F right-front"), (b"3", "LS_R left-rear"), (b"4", "RS_R right-rear")]
+WHEELS = [(b"1", "LS_F front-left"), (b"2", "RS_F front-right"), (b"3", "LS_R rear-right"), (b"4", "RS_R rear-left")]
 HB_PERIOD = 0.1
 
 

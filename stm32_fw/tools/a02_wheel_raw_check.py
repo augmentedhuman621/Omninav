@@ -21,8 +21,10 @@ import serial
 
 HB_PERIOD = 0.1
 
-WHEEL_NAMES = {1: "LS_F (left front)", 2: "RS_F (right front)",
-               3: "LS_R (left rear)", 4: "RS_R (right rear)"}
+# Channel -> physical wheel: the channels are numbered by rotation group, so the
+# two rear channels are crossed with respect to left/right on this X chassis.
+WHEEL_NAMES = {1: "LS_F (front-left)", 2: "RS_F (front-right)",
+               3: "LS_R (rear-right)", 4: "RS_R (rear-left)"}
 
 
 class Bench:
@@ -152,7 +154,9 @@ def main() -> int:
 
     if args.pair is not None:
         targets = [("PAIR-" + args.pair.upper(), "e" if args.pair == "a" else "t",
-                    "wheels 1+3 (LS_F + LS_R)" if args.pair == "a" else "wheels 2+4 (RS_F + RS_R)")]
+                    "ch 1+3 (front-left + rear-right, one diagonal)"
+                    if args.pair == "a" else
+                    "ch 2+4 (front-right + rear-left, the other diagonal)")]
     else:
         targets = [(f"wheel {w}/4", str(w), WHEEL_NAMES[w]) for w in wheels]
 

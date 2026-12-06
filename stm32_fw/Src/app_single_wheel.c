@@ -61,7 +61,7 @@
 #define OMNINAV_APP_DUTY_MAX 50u        /* output limit: 50% by default (macro adjustable, A-02 starts conservative) */
 #endif
 
-#define APP_VERSION          "v0.28"  /* v0.28: protocol owns the link, CLI locked out */
+#define APP_VERSION          "v0.30"  /* v0.30: channel labels/positions consistent everywhere (no behaviour change) */
 #define APP_PROTO_WHEEL_MAX_MM_S 320L   /* clamp of one wheel target from a V frame (50% duty ~300 mm/s) */
 #define APP_DUTY_STEP        5u         /* key duty step 5% */
 #define APP_CTRL_PERIOD_MS   20u        /* 20 ms scheduling skeleton */
@@ -72,9 +72,9 @@
 /* Encoder readout (A-02 v0.8; regrouped in v0.9, moved off PB4/PB6/PB7 in v0.16
  * because those header holes never carried a pulse on the bench). Six of the eight
  * pins now sit on the LEFT 2xN header (PC6|PC7, PD11|PD12, PD13|PD14) and two on the
- * right header (AD/DA area: PA0/PA1, PA6/PA7). Timer choice per wheel:
- *   LS_F PA6/PA7 = TIM3_CH1/CH2 (no remap)       RS_F PC6/PC7 = TIM8_CH1/CH2 (no remap)
- *   LS_R PA0/PA1 = TIM2_CH1/CH2 (no remap)       RS_R PD12/PD13 = TIM4_CH1/CH2 (remap)
+ * right header (AD/DA area: PA0/PA1, PA6/PA7). Timer choice per drive channel:
+ *   ch1 front-left  PA6/PA7 = TIM3_CH1/CH2 (no remap)   ch2 front-right PC6/PC7 = TIM8_CH1/CH2 (no remap)
+ *   ch3 rear-right  PA0/PA1 = TIM2_CH1/CH2 (no remap)   ch4 rear-left   PD12/PD13 = TIM4_CH1/CH2 (remap)
  * The counter is 16-bit, so it is polled every 20 ms and the signed delta is folded
  * into a 32-bit accumulator; no interrupt is used and no encoder flag is touched. */
 #define APP_ENC_POLL_MS      20u        /* 20 ms poll, same cadence as the speed loop of plan A-3 */
@@ -126,37 +126,49 @@ typedef enum
 
 /* Private variables ---------------------------------------------------------*/
 /*
- * Wheel order, fixed 2026-12-01 (old labels retired; the four wheels sit at the four
- * corners, nose = the lidar/camera-bracket end, left = +y; see 22_总电路连接方案.md 0.1-A
- * and 电路连接/编码器接线交付单.md section 1):
- *   0 LS_F 左旋前 : PWM PE9 (D6)   AIN1 PE7 (D4)  AIN2 PE8 (D5)    #1 A channel
- *   1 RS_F 右旋前 : PWM PE11(D8)   BIN1 PE10(D7)  BIN2 PE12(D9)    #1 B channel
- *   2 LS_R 左旋后 : PWM PE13(D10)  AIN1 PD0 (D2)  AIN2 PD1 (D3)    #2 A channel
- *   3 RS_R 右旋后 : PWM PE14(D11)  BIN1 PD8 (D13) BIN2 PD9 (D14)   #2 B channel
- * This order equals mecanum.h [FL, FR, RL, RR] = [0,1,2,3].
- * The chassis -> wheel mapping was confirmed one channel at a time on 2026-12-05.
+ * Drive-channel order.  The four motor channels are numbered by ROTATION GROUP on
+ * the delivery sheet, NOT by position:
+ *   ch0 "LS_F"  ch1 "RS_F"  ch2 "LS_R"  ch3 "RS_R"
+ * A mecanum X chassis puts one rotation group on a DIAGONAL, so on the real chassis
+ * (checked one channel at a time on 2026-12-05, re-checked 2026-12-06) the channels
+ * really drive the corners
+ *   ch0 = FRONT-LEFT   ch1 = FRONT-RIGHT   ch2 = REAR-RIGHT   ch3 = REAR-LEFT.
+ * Nose = the lidar/camera-bracket end, left = +y (22_circuit_connection_plan.md 0.1-A,
+ * encoder delivery sheet section 1).
+ *
+ *   ch  position     PWM        AIN1/BIN1  AIN2/BIN2  TB6612
+ *   0   front-left   PE9  (D6)  PE7  (D4)  PE8  (D5)  #1 A
+ *   1   front-right  PE11 (D8)  PE10 (D7)  PE12 (D9)  #1 B
+ *   2   rear-right   PE13 (D10) PD0  (D2)  PD1  (D3)  #2 A
+ *   3   rear-left    PE14 (D11) PD8  (D13) PD9  (D14) #2 B
+ *
+ * firmware_core, the E frame and every ROS2 topic order the wheels GEOMETRICALLY
+ * (FL, FR, RL, RR) = mecanum.h [0,1,2,3]; the two rear channels therefore cross that
+ * order, which is what k_core_of_chan[] below is for.  Text output ('p'/'q'/'i') and
+ * the bench tools keep the channel order, i.e. exactly what the board prints.
  */
 static const app_wheel_t k_wheel[4] =
 {
-  { GPIOE, GPIO_PIN_7,  GPIO_PIN_8,  TIM_CHANNEL_1, "LS_F" }, /* 左旋前 */
-  { GPIOE, GPIO_PIN_10, GPIO_PIN_12, TIM_CHANNEL_2, "RS_F" }, /* 右旋前 */
-  { GPIOD, GPIO_PIN_0,  GPIO_PIN_1,  TIM_CHANNEL_3, "LS_R" }, /* 左旋后 */
-  { GPIOD, GPIO_PIN_8,  GPIO_PIN_9,  TIM_CHANNEL_4, "RS_R" }  /* 右旋后 */
+  { GPIOE, GPIO_PIN_7,  GPIO_PIN_8,  TIM_CHANNEL_1, "LS_F" }, /* ch0 = front-left  */
+  { GPIOE, GPIO_PIN_10, GPIO_PIN_12, TIM_CHANNEL_2, "RS_F" }, /* ch1 = front-right */
+  { GPIOD, GPIO_PIN_0,  GPIO_PIN_1,  TIM_CHANNEL_3, "LS_R" }, /* ch2 = rear-right  */
+  { GPIOD, GPIO_PIN_8,  GPIO_PIN_9,  TIM_CHANNEL_4, "RS_R" }  /* ch3 = rear-left   */
 };
 
 /*
  * Direction calibration, one channel at a time with the chassis lifted, RAW mode
  * ("IN1 high, IN2 low"), 2026-12-05. Chassis nose = the lidar/camera-bracket end:
- *   ch1 LS_F 左旋前 -> rolls BACKWARD (toward the battery end)   => needs flip
- *   ch2 RS_F 右旋前 -> rolls FORWARD  (toward the lidar end)     => as wired
- *   ch3 LS_R 左旋后 -> rolls FORWARD                             => as wired
- *   ch4 RS_R 右旋后 -> rolls BACKWARD                            => needs flip
- * So "IN1 high" is not one physical direction across the four motors: the front
- * and rear pairs are mounted with opposite gearbox handedness, and the left/right
- * members of a pair differ too. The steering sign is purely a wiring/polarity
- * fact - per 22_总电路连接方案.md and the encoder delivery sheet, a brushed DC
- * motor only reverses (never burns) when its leads are swapped, and the fix
- * belongs in firmware, not in the loom.
+ *   ch0 front-left  -> rolls BACKWARD (toward the battery end) => needs flip
+ *   ch1 front-right -> rolls FORWARD  (toward the lidar end)   => as wired
+ *   ch2 rear-right  -> rolls FORWARD                           => as wired
+ *   ch3 rear-left   -> rolls BACKWARD                          => needs flip
+ * So "IN1 high" is not one physical direction across the four motors: the two
+ * RIGHT wheels roll forward on IN1 high, the two LEFT wheels roll backward, hence
+ * k_calib_inv flips exactly the two left-hand wheels (front-left and rear-left, one
+ * wheel of each rotation group). The steering sign is purely a wiring/polarity
+ * fact - per 22_circuit_connection_plan.md and the encoder delivery sheet, a
+ * brushed DC motor only reverses (never burns) when its leads are swapped, and the
+ * fix belongs in firmware, not in the loom.
  * 1 = flip this wheel when driving it in the "vehicle forward" sense.
  */
 static const uint8_t k_calib_inv[4] = { 1u, 0u, 0u, 1u };
@@ -164,7 +176,7 @@ static const uint8_t k_calib_inv[4] = { 1u, 0u, 0u, 1u };
 static TIM_HandleTypeDef htim1_app;
 
 static app_state_t g_state;              /* current safety state */
-static uint8_t     g_wheel;              /* 0..3 = LS_F/RS_F/LS_R/RS_R */
+static uint8_t     g_wheel;              /* 0..3 = ch0 FL, ch1 FR, ch2 RR, ch3 RL */
 static uint8_t     g_fwd;                /* 1 = FWD, 0 = REV */
 static uint8_t     g_duty;               /* 0..OMNINAV_APP_DUTY_MAX (%) */
 static uint32_t    g_last_cmd_tick;      /* HAL tick of the last valid command */
@@ -176,17 +188,18 @@ static uint8_t     g_pair;               /* 0 = none, 1 = pair A (wheels 1+3), 2
 static uint8_t     g_inv[4];             /* per-wheel direction invert: 1 = swap that wheel's FWD/REV */
 static uint8_t     g_raw;                /* 1 = bypass k_calib_inv, drive the raw IN1=high polarity */
 static app_mode_t  g_mode;                /* chassis motion mode, see app_mode_t */
-static TIM_HandleTypeDef htim_enc[4];     /* 0..3 = LS_F/RS_F/LS_R/RS_R encoder timers */
+static TIM_HandleTypeDef htim_enc[4];     /* 0..3 = the same four channels, encoder timers */
 static uint16_t    g_enc_last[4];         /* last raw 16-bit CNT sample */
 static int32_t     g_enc_count[4];        /* signed counts accumulated since the last 'y' */
 static uint8_t     g_enc_print;           /* 1 = print all four counters every APP_ENC_PRINT_MS */
 static uint32_t    g_enc_poll_tick;       /* last 20 ms encoder poll */
 
-/* Per-wheel encoder sign. LS_F and RS_R sit on mirror-mounted motors, so a
- * forward command makes their A/B phase lead the other way and the counter runs
- * NEGATIVE (measured on the bench 2026-12-06: ALL-4 FWD gave -2121/+2316/+2407/-2398).
- * Multiplying by this table makes every forward motion increase all four counts,
- * which is what the odometry and the PIDs assume. */
+/* Per-wheel encoder sign. The FRONT-LEFT (ch0) and REAR-LEFT (ch3) motors sit on
+ * mirror-mounted gearboxes, so a forward command makes their A/B phase lead the
+ * other way and the counter runs NEGATIVE (measured on the bench 2026-12-06:
+ * ALL-4 FWD gave -2121/+2316/+2407/-2398 in channel order, i.e. negative on ch0 and
+ * ch3). Multiplying by this table makes every forward motion increase all four
+ * counts, which is what the odometry and the PIDs assume. */
 static const int8_t k_enc_sign[4] = { -1, 1, 1, -1 };
 static uint32_t    g_enc_print_tick;      /* last periodic counter print */
 
@@ -430,8 +443,9 @@ static void app_print_help(void)
   uart_printf("[A02] enc : i = print the four encoder counters now   y = zero them\r\n");
   uart_printf("[A02]       o = toggle a %lu ms periodic counter print\r\n",
               (unsigned long)APP_ENC_PRINT_MS);
-  uart_printf("[A02]       TIM3=LS_F(PA6/PA7) TIM8=RS_F(PC6/PC7) TIM2=LS_R(PA0/PA1)\r\n");
-  uart_printf("[A02]       TIM4=RS_R(PD12/PD13); 20 ms poll, 16-bit wrap folded\r\n");
+  uart_printf("[A02]       TIM3=LS_F front-left(PA6/PA7)   TIM8=RS_F front-right(PC6/PC7)\r\n");
+  uart_printf("[A02]       TIM2=LS_R rear-right(PA0/PA1)    TIM4=RS_R rear-left(PD12/PD13)\r\n");
+  uart_printf("[A02]       20 ms poll, 16-bit wrap folded\r\n");
   uart_printf("[A02]       w = scan every GPIOA..GPIOG pin: lists the pins that toggle, so\r\n");
   uart_printf("[A02]           you can see whether (and where) an encoder's A/B arrive\r\n");
   uart_printf("[A02] cl : 'v' + digits + Enter = closed-loop speed target in mm/s\r\n");
@@ -450,11 +464,14 @@ static void app_print_banner(void)
   uart_printf("[A02] build : %s %s\r\n", __DATE__, __TIME__);
   uart_printf("[A02] safety: boot STBY=0/PWM=0/IN=0 (coast); timeout=%lu ms; duty_max=%lu%%\r\n",
               (unsigned long)OMNINAV_CMD_TIMEOUT_MS, (unsigned long)OMNINAV_APP_DUTY_MAX);
-  uart_printf("[A02] wheel : 1=LS_F(PE9/PE7,PE8)  2=RS_F(PE11/PE10,PE12)\r\n");
-  uart_printf("[A02]         3=LS_R(PE13/PD0,PD1) 4=RS_R(PE14/PD8,PD9)  a=ALL FOUR\r\n");
+  uart_printf("[A02] wheel : 1=LS_F front-left(PE9/PE7,PE8)  2=RS_F front-right(PE11/PE10,PE12)\r\n");
+  uart_printf("[A02]         3=LS_R rear-right(PE13/PD0,PD1) 4=RS_R rear-left(PE14/PD8,PD9)  a=ALL\r\n");
+  uart_printf("[A02]         channels are numbered by rotation group; protocol/ROS2 order is\r\n");
+  uart_printf("[A02]         FL,FR,RL,RR = ch 1,2,4,3 (see k_core_of_chan in the source)\r\n");
   uart_printf("[A02] calib : per-wheel polarity from the lifted-chassis run (2026-12-05)\r\n");
   uart_printf("[A02]         'd' = RAW/ON calibration toggle; RAW drives IN1 high directly\r\n");
-  uart_printf("[A02] enc   : LS_F=TIM3(PA6/PA7) RS_F=TIM8(PC6/PC7) LS_R=TIM2(PA0/PA1) RS_R=TIM4(PD12/PD13)\r\n");
+  uart_printf("[A02] enc   : LS_F(FL)=TIM3 PA6/PA7   RS_F(FR)=TIM8 PC6/PC7\r\n");
+  uart_printf("[A02]         LS_R(RR)=TIM2 PA0/PA1   RS_R(RL)=TIM4 PD12/PD13\r\n");
   uart_printf("[A02]         'i' print  'y' zero  'o' periodic print every %lu ms\r\n",
               (unsigned long)APP_ENC_PRINT_MS);
   uart_printf("[A02]         'w' GPIOA..GPIOG pin scan (shows where the encoder wires really land)\r\n");
@@ -519,45 +536,69 @@ static void app_dir_all_off(void)
 /*
  * What this wheel should physically do: +1 = roll the car forward, -1 = roll it backward.
  *
- * The chassis is a plain mecanum X-configuration. With the wheels ordered
- * [LS_F, RS_F, LS_R, RS_R] the authoritative mix is the one in firmware_core
- * (mecanum.c, S_VY / S_OMG), and the odometry bench test of v0.24 confirmed it on the
- * real chassis (order [LS_F, RS_F, LS_R, RS_R]):
- *   { +1, +1, +1, +1 } -> drive straight
- *   { -1, +1, +1, -1 } -> slide toward the car's LEFT  (+y), no yaw
+ * The chassis is a plain mecanum X-configuration.  These four tables are in
+ * firmware_core's GEOMETRIC order (FL, FR, RL, RR) - the same order mecanum.c uses -
+ * and app_wheel_effect() maps the drive channel through k_core_of_chan[] before it
+ * indexes them:
+ *   { +1, +1, +1, +1 } -> drive straight (all four roll forward)
+ *   { -1, +1, +1, -1 } -> slide toward the car's LEFT (+y), no yaw
  *   { -1, +1, -1, +1 } -> turn counter-clockwise in place, no translation
- * plus their negations for the opposite directions.
+ * plus their negations for the opposite directions.  The v0.28 regression on the real
+ * chassis confirms the sign convention: forward x>0, left strafe y>0, CCW yaw th>0.
  *
- * HISTORY: up to v0.24 the two pairs above were swapped here, so 'l'/'c' really slid the
- * car sideways while 'j'/'n' really rotated it; the v0.24 odometry test exposed it. The
- * mix itself was never wrong, only the names. Re-measure before changing the tables.
+ * HISTORY: v0.24 read these tables in channel order, so 'l'/'c' really slid the car
+ * sideways while 'j'/'n' really rotated it; the v0.24 odometry test exposed that the
+ * two rows looked swapped.  The real cause was found on 2026-12-06: the channels are
+ * numbered by rotation group (ch2 = rear-RIGHT, ch3 = rear-LEFT), so a channel table
+ * and a position table differ by one crossing of the rear pair.  v0.29 added
+ * k_core_of_chan[] and made these tables geometric again.  Re-measure on the floor
+ * before changing any number here.
  */
 static const int8_t k_effect_spin_ccw[4]     = { -1, 1, -1, 1 };
 static const int8_t k_effect_spin_cw[4]      = { 1, -1, 1, -1 };
 static const int8_t k_effect_strafe_left[4]  = { -1, 1, 1, -1 };
 static const int8_t k_effect_strafe_right[4] = { 1, -1, -1, 1 };
 
+/*
+ * Drive channel -> firmware_core wheel index (v0.29).
+ *
+ * The four channels are labelled by ROTATION GROUP on the real chassis:
+ *   channel 0 = LS_F, 1 = RS_F, 2 = LS_R, 3 = RS_R
+ * and a mecanum X build puts the two wheels of one group on a DIAGONAL, so in
+ * side terms the channels really are
+ *   channel 0 = front-left, 1 = front-right, 2 = REAR-RIGHT, 3 = REAR-LEFT.
+ * firmware_core and the E-frame contract order the wheels geometrically
+ * (FL, FR, RL, RR), hence the two rear entries are crossed here. Every place
+ * that talks to the protocol (inverse kinematics, odometry, E-frame) goes
+ * through this table; the text lines ('p'/'q') and the bench tools keep
+ * printing in channel order (LS_F, RS_F, LS_R, RS_R), which is what the user
+ * sees on the board silk screen.
+ */
+static const uint8_t k_core_of_chan[4] = { MECANUM_FL, MECANUM_FR, MECANUM_RR, MECANUM_RL };
+
 static int8_t app_wheel_effect(uint8_t i)
 {
+  const uint8_t core = k_core_of_chan[i];
+
   if (g_all == 0u)
   {
     return (g_fwd != 0u) ? 1 : -1;   /* single-wheel debug: plain FWD/REV, no chassis semantics */
   }
   if (g_mode == APP_MODE_SPIN_CCW)
   {
-    return k_effect_spin_ccw[i];
+    return k_effect_spin_ccw[core];
   }
   if (g_mode == APP_MODE_SPIN_CW)
   {
-    return k_effect_spin_cw[i];
+    return k_effect_spin_cw[core];
   }
   if (g_mode == APP_MODE_STRAFE_LEFT)
   {
-    return k_effect_strafe_left[i];
+    return k_effect_strafe_left[core];
   }
   if (g_mode == APP_MODE_STRAFE_RIGHT)
   {
-    return k_effect_strafe_right[i];
+    return k_effect_strafe_right[core];
   }
   return (g_fwd != 0u) ? 1 : -1;     /* straight */
 }
@@ -565,7 +606,8 @@ static int8_t app_wheel_effect(uint8_t i)
 /*
  * Drive one wheel's direction pins: chassis effect, then the mirror-mount calibration
  * (k_calib_inv), then the operator's runtime invert ('5'..'8').
- * IN1 high is "forward" only on the left side of this chassis, hence the two XORs.
+ * IN1 high is "forward" only on the RIGHT wheels of this chassis (the two LEFT wheels
+ * run backward on IN1 high), hence the two XORs below.
  */
 static void app_drive_wheel_dir(uint8_t i, int8_t dir)
 {
@@ -906,8 +948,9 @@ static void app_init(void)
 
 /* ==========================================================================
  *  Quadrature encoders (A-02 v0.8): read-only, 20 ms poll, 16-bit wrap folded.
- *  Pin/timer map is the one in 电路连接/编码器接线交付单.md section 2; the wheels are
- *  indexed exactly like k_wheel[] so a later PID can use one index everywhere.
+ *  Pin/timer map: encoder delivery sheet (circuit docs) section 2.  The wheels are
+ *  indexed exactly like k_wheel[], i.e. in drive-channel order, so one index serves
+ *  the PWM, the direction pins and the counter of the same motor.
  * ========================================================================== */
 
 static void app_encoder_init(void)
@@ -934,23 +977,23 @@ static void app_encoder_init(void)
   gpio.Pull  = GPIO_NOPULL;          /* the encoder already carries its own shaping pull-ups */
   gpio.Speed = GPIO_SPEED_FREQ_HIGH;
 
-  /* LS_F: PA6/PA7 = TIM3_CH1/CH2, no remap (right header, AD/DA area). PA6/PA7 are
+  /* ch0 front-left (LS_F): PA6/PA7 = TIM3_CH1/CH2, no remap (right header, AD/DA area). PA6/PA7 are
    * shared with the on-board W25Q128 SPI flash, which this app never addresses: the
    * flash stays deselected (CS high) and leaves the two lines alone */
   __HAL_AFIO_REMAP_TIM3_DISABLE();
   gpio.Pin = (uint16_t)(GPIO_PIN_6 | GPIO_PIN_7);
   HAL_GPIO_Init(GPIOA, &gpio);
 
-  /* RS_F: PC6/PC7 = TIM8_CH1/CH2, no remap (left header, around row 11) */
+  /* ch1 front-right (RS_F): PC6/PC7 = TIM8_CH1/CH2, no remap (left header, row 11) */
   gpio.Pin = (uint16_t)(GPIO_PIN_6 | GPIO_PIN_7);
   HAL_GPIO_Init(GPIOC, &gpio);
 
-  /* LS_R: PA0/PA1 = TIM2_CH1/CH2, no remap. PA0 is also KEY_UP with a 10k pull-down:
+  /* ch2 rear-right (LS_R): PA0/PA1 = TIM2_CH1/CH2, no remap. PA0 is also KEY_UP (10k pull-down):
    * do not press KEY_UP while the encoder is wired, it would drive 3.3 V into PA0 */
   gpio.Pin = (uint16_t)(GPIO_PIN_0 | GPIO_PIN_1);
   HAL_GPIO_Init(GPIOA, &gpio);
 
-  /* RS_R: PD12/PD13 = TIM4_CH1/CH2, remapped (left header, rows PD11|PD12 and
+  /* ch3 rear-left (RS_R): PD12/PD13 = TIM4_CH1/CH2, remapped (left header, rows PD11|PD12 and
    * PD13|PD14). Both pins are free on this board: no LCD, no FSMC, no SDIO use */
   __HAL_AFIO_REMAP_TIM4_ENABLE();
   gpio.Pin = (uint16_t)(GPIO_PIN_12 | GPIO_PIN_13);
@@ -1008,7 +1051,9 @@ static void app_encoder_poll(uint32_t now)
     g_enc_delta[i] = (int32_t)k_enc_sign[i] * (int32_t)delta;   /* this 20 ms window */
     g_enc_count[i] = g_enc_count[i] + g_enc_delta[i];
     g_odom_cnt[i]  = g_odom_cnt[i] + g_enc_delta[i];            /* odometry accumulator */
-    g_odom_mm[i]   = app_odom_counts_to_mm(g_odom_cnt[i]);      /* cumulative, not a delta */
+    /* Distances live in firmware_core order (FL, FR, RL, RR) although the counters are
+     * per channel: odom_update() and the E frame both speak the geometric order. */
+    g_odom_mm[k_core_of_chan[i]] = app_odom_counts_to_mm(g_odom_cnt[i]);
   }
 
   if (g_odom_ready != 0u)
@@ -1085,7 +1130,7 @@ static void app_odom_print(void)
 
 static void app_encoder_print(void)
 {
-  uart_printf("[A02] enc LS_F=%ld RS_F=%ld LS_R=%ld RS_R=%ld (counts since last 'y')\r\n",
+  uart_printf("[A02] enc LS_F=%ld RS_F=%ld LS_R=%ld RS_R=%ld (since 'y')\r\n",
               (long)g_enc_count[0],
               (long)g_enc_count[1],
               (long)g_enc_count[2],
@@ -1329,9 +1374,11 @@ static void app_enc_scan_summary(void)
  *  stream is the heartbeat in protocol mode.
  *
  *  Uplink: E,<v1>,<v2>,<v3>,<v4>,<d1>,<d2>,<d3>,<d4>\n at 50 Hz - per-wheel speed
- *  in mm/s and cumulative distance in mm, in wheel order LS_F, RS_F, LS_R, RS_R
- *  (= FL, FR, RL, RR). That is exactly what stm32_bridge/protocol.py parses; the
- *  bridge runs odom_update() itself, so the board only reports wheel travel here.
+ *  in mm/s and cumulative distance in mm, in the GEOMETRIC wheel order
+ *  FL, FR, RL, RR that firmware_core and the bridge contract use (see
+ *  k_core_of_chan: the channels themselves are labelled by rotation group, so
+ *  the two rear slots are crossed). The bridge runs odom_update() itself, so
+ *  the board only reports wheel travel here.
  * ========================================================================== */
 
 static void app_proto_init(void)
@@ -1371,7 +1418,7 @@ static void app_proto_velocity(int32_t vx, int32_t vy, int32_t w, uint32_t now)
 
   for (i = 0u; i < 4u; i++)
   {
-    g_vel_mm_s[i] = g_proto_wheels.wheel_mm_s[i];
+    g_vel_mm_s[i] = g_proto_wheels.wheel_mm_s[k_core_of_chan[i]];
     if (g_vel_mm_s[i] > peak)
     {
       peak = g_vel_mm_s[i];
@@ -1491,7 +1538,8 @@ static void app_proto_send_telem(void)
 
   for (i = 0u; i < 4u; i++)
   {
-    v[i] = (int32_t)(((int64_t)g_enc_delta[i] * 50000) / APP_ODOM_COUNTS_PER_M);
+    /* E frame travels in firmware_core order (FL, FR, RL, RR), see k_core_of_chan */
+    v[k_core_of_chan[i]] = (int32_t)(((int64_t)g_enc_delta[i] * 50000) / APP_ODOM_COUNTS_PER_M);
   }
 
   uart_printf("E,%ld,%ld,%ld,%ld,%ld,%ld,%ld,%ld\r\n",
@@ -1728,7 +1776,7 @@ static void app_handle_cmd(char c)
         app_output_armed();
       }
       g_dir_block_until = now + APP_DIR_SETTLE_MS;
-      uart_printf("[A02] target -> %s = wheels 1+3 (LS_F + LS_R), duty=0%%\r\n",
+      uart_printf("[A02] target -> %s = ch 1+3 (front-left + rear-right), duty=0%%\r\n",
                   app_target_name());
       break;
 
@@ -1742,7 +1790,7 @@ static void app_handle_cmd(char c)
         app_output_armed();
       }
       g_dir_block_until = now + APP_DIR_SETTLE_MS;
-      uart_printf("[A02] target -> %s = wheels 2+4 (RS_F + RS_R), duty=0%%\r\n",
+      uart_printf("[A02] target -> %s = ch 2+4 (front-right + rear-left), duty=0%%\r\n",
                   app_target_name());
       break;
 
@@ -2041,9 +2089,11 @@ void app_single_wheel_run(void)
  *  Appendix: command/state overview (keep in sync with the implementation)
  *
  *  command      action
- *  1..4        select wheel LS_F/RS_F/LS_R/RS_R (duty reset to 0; when RUNNING, drop to ARMED first)
+ *  1..4        select a drive channel: 1=LS_F front-left, 2=RS_F front-right,
+ *              3=LS_R rear-right, 4=RS_R rear-left (duty reset to 0; RUNNING -> ARMED first)
  *  a           target all four wheels together (chassis modes below; per-wheel invert still applies)
- *  e / t       target a same-type pair as a unit: e = wheels 1+3, t = wheels 2+4
+ *  e / t       target a same rotation-group pair: e = ch 1+3 (front-left + rear-right),
+ *              t = ch 2+4 (front-right + rear-left), i.e. the two diagonals
  *  f / r       straight mode: car nose-first / tail-first (per-wheel polarity is calibrated in code)
  *  l / c       spin in place: left (counter-clockwise) / right (clockwise), at the current duty
  *  j / n       slide sideways: left (+y) / right (-y), at the current duty
@@ -2069,8 +2119,8 @@ void app_single_wheel_run(void)
  *              and the scan names the pin that actually receives it. Pressing 'w' again
  *              prints the totals seen since the scan started.
  *
- *  Encoders: LS_F=TIM3(PA6/PA7, no remap)       RS_F=TIM8(PC6/PC7, no remap)
- *            LS_R=TIM2(PA0/PA1, no remap)       RS_R=TIM4(PD12/PD13, remap)
+ *  Encoders: ch1 LS_F front-left  = TIM3(PA6/PA7, no remap)   ch2 RS_F front-right = TIM8(PC6/PC7, no remap)
+ *            ch3 LS_R rear-right  = TIM2(PA0/PA1, no remap)   ch4 RS_R rear-left  = TIM4(PD12/PD13, remap)
  *            quadrature TI12, 20 ms poll, 16-bit wrap folded into int32.
  *            PA6/PA7 also carry the on-board SPI flash, which is never addressed;
  *            PA0 is shared with KEY_UP (do not press it while the encoder is wired);

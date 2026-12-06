@@ -12,7 +12,7 @@ How the counters are meant to be used:
     1) hand-turn exactly one wheel one full revolution and watch which counter
        moves: that proves the "timer -> physical wheel" map;
     2) a full turn of a 60:1 geared wheel should read about 2640 counts
-       (11 lines x 4 edges x 60), see 电路连接/编码器接线交付单.md section 7;
+       (11 lines x 4 edges x 60), see the encoder wiring delivery note, section 7;
     3) push the whole car 0.5 m forward: all four deltas must have the same sign.
        A reversed one is fixed in firmware (count = -count), never by rewiring.
 
@@ -35,6 +35,8 @@ QUIET_AFTER_BANNER = 0.8
 ENC_RE = re.compile(
     r"enc LS_F=(-?\d+)\s+RS_F=(-?\d+)\s+LS_R=(-?\d+)\s+RS_R=(-?\d+)"
 )
+# Channel labels as printed by the firmware. The channels are numbered by rotation
+# group, so on this X chassis LS_R is the REAR-RIGHT wheel and RS_R the REAR-LEFT one.
 WHEELS = ("LS_F", "RS_F", "LS_R", "RS_R")
 
 
@@ -150,8 +152,8 @@ def main() -> int:
         peak = max(d, key=abs) if d else 0
         print(f"{name:6s} {col[0]:8d} {col[-1]:8d} {col[-1] - col[0]:8d} {peak:10d}")
     print()
-    print("判读：手转一个轮子整整一圈应 ≈2640 counts（11 线 x 4 倍频 x 60 减速比）；")
-    print("      四轮都不动 = 编码器没接上或 3.3 V/GND 未共地；只有一个在动 = 只有那一路接对了。")
+    print("Reading: one hand-turned revolution of a wheel should be ~2640 counts (11 lines x 4 edges x 60 gear ratio);")
+    print("         no wheel moving = encoder not connected or 3.3 V/GND not shared; only one moving = only that channel is wired.")
     bench.close()
     return 0
 
