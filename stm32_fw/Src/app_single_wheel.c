@@ -54,7 +54,7 @@
 #define OMNINAV_APP_DUTY_MAX 50u        /* output limit: 50% by default (macro adjustable, A-02 starts conservative) */
 #endif
 
-#define APP_VERSION          "v0.9"   /* v0.9: encoder pins regrouped per the board silkscreen (LS_F=PB4/PB5, RS_F=PC6/PC7, LS_R=PA0/PA1, RS_R=PB6/PB7) */
+#define APP_VERSION          "v0.12"  /* v0.12: pin scan extended to every GPIO port A..G */
 #define APP_DUTY_STEP        5u         /* key duty step 5% */
 #define APP_CTRL_PERIOD_MS   20u        /* 20 ms scheduling skeleton */
 #define APP_STATUS_MS        500u       /* periodic status print */
@@ -164,6 +164,13 @@ static int32_t     g_enc_count[4];        /* signed counts accumulated since the
 static uint8_t     g_enc_print;           /* 1 = print all four counters every APP_ENC_PRINT_MS */
 static uint32_t    g_enc_poll_tick;       /* last 20 ms encoder poll */
 static uint32_t    g_enc_print_tick;      /* last periodic counter print */
+#define APP_SCAN_PORTS   7u             /* GPIOA..GPIOG are scanned by 'w' */
+static uint8_t     g_enc_scan;            /* 1 = raw pin scan of GPIOA/B/C is on */
+static uint16_t    g_scan_prev[APP_SCAN_PORTS];      /* last sampled IDR per port */
+static uint32_t    g_scan_cnt[APP_SCAN_PORTS][16];   /* level changes per pin since 'w' */
+static uint32_t    g_scan_shown[APP_SCAN_PORTS][16]; /* count already reported on the serial line */
+static uint32_t    g_enc_scan_tick;       /* last 20 ms scan sample */
+static uint32_t    g_scan_print_tick;     /* last periodic scan summary line */
 
 /* External symbols: provided by main.c */
 extern UART_HandleTypeDef huart1;
@@ -175,6 +182,12 @@ static void app_encoder_init(void);
 static void app_encoder_poll(uint32_t now);
 static void app_encoder_print(void);
 static void app_encoder_zero(void);
+static GPIO_TypeDef *app_scan_port(uint8_t i);
+static char app_scan_port_letter(uint8_t i);
+static void app_enc_scan_reset(uint32_t now);
+static void app_enc_scan(uint32_t now);
+static void app_enc_scan_print(void);
+static void app_enc_scan_summary(void);
 static void app_print_banner(void);
 static void app_print_help(void);
 static void app_print_status(void);
@@ -269,6 +282,8 @@ static void app_print_help(void)
               (unsigned long)APP_ENC_PRINT_MS);
   uart_printf("[A02]       TIM3=LS_F(PB4/PB5) TIM8=RS_F(PC6/PC7) TIM2=LS_R(PA0/PA1)\r\n");
   uart_printf("[A02]       TIM4=RS_R(PB6/PB7); 20 ms poll, 16-bit wrap folded\r\n");
+  uart_printf("[A02]       w = scan every GPIOA..GPIOG pin: lists the pins that toggle, so\r\n");
+  uart_printf("[A02]           you can see whether (and where) an encoder's A/B arrive\r\n");
   uart_printf("[A02] run : '+' to 10..20%% -> 'g' -> send 'k' every <=100 ms\r\n");
   uart_printf("[A02] stop: stop sending 'k' -> output revoked within %lu ms\r\n",
               (unsigned long)OMNINAV_CMD_TIMEOUT_MS);
@@ -289,6 +304,7 @@ static void app_print_banner(void)
   uart_printf("[A02] enc   : LS_F=TIM3(PB4/PB5) RS_F=TIM8(PC6/PC7) LS_R=TIM2(PA0/PA1) RS_R=TIM4(PB6/PB7)\r\n");
   uart_printf("[A02]         'i' print  'y' zero  'o' periodic print every %lu ms\r\n",
               (unsigned long)APP_ENC_PRINT_MS);
+  uart_printf("[A02]         'w' GPIOA..GPIOG pin scan (shows where the encoder wires really land)\r\n");
   uart_printf("[A02] port  : USART1 debug (single-char); frozen USART2 NOT touched\r\n");
   uart_printf("[A02] pre   : STBY(PE15) must be wired to TB6612, NOT tied to 3.3V\r\n");
   uart_printf("[A02] ==================================================\r\n");
@@ -688,6 +704,219 @@ static void app_encoder_zero(void)
 }
 
 /* ==========================================================================
+ *  Encoder pin scan (A-02 v0.11, extended to every port in v0.12)
+ *
+ *  The four counters are the only evidence that an encoder is wired, and a
+ *  counter stuck at zero cannot tell whether the signal never arrives (wrong
+ *  hole, loose dupont, missing 3.3 V/GND) or the timer fails to decode it.
+ *  Reading the GPIO input data register works next to a running input-capture
+ *  timer, so 'w' samples every pin of GPIOA/B/C every 20 ms, counts level
+ *  changes per pin and prints a 500 ms line with the pins that toggled.
+ *  Driving a wheel (or turning it by hand) must toggle that wheel's A/B pins.
+ *  If the expected pins stay silent while other pins count, the wire sits on the
+ *  wrong hole -- the scan names the pin that really receives the signal.
+ *  PA9/PA10 (USART1 debug) are skipped: the console traffic itself toggles them.
+ * ========================================================================== */
+
+static GPIO_TypeDef *app_scan_port(uint8_t i)
+{
+  switch (i)
+  {
+    case 0u:  return GPIOA;
+    case 1u:  return GPIOB;
+    case 2u:  return GPIOC;
+    case 3u:  return GPIOD;
+    case 4u:  return GPIOE;
+    case 5u:  return GPIOF;
+    default:  return GPIOG;
+  }
+}
+
+/* Pins the scan must ignore: the console is on PA9/PA10 and the motor outputs
+ * (direction, PWM, STBY) toggle or sit at logic levels of their own, so their
+ * edges say nothing about the encoders */
+static uint16_t app_scan_skip(uint8_t i)
+{
+  switch (i)
+  {
+    case 0u:  return (uint16_t)(GPIO_PIN_9 | GPIO_PIN_10);           /* USART1 TX/RX */
+    case 3u:  return (uint16_t)(GPIO_PIN_0 | GPIO_PIN_1 | GPIO_PIN_8 | GPIO_PIN_9);
+    case 4u:  return (uint16_t)(GPIO_PIN_7 | GPIO_PIN_8 | GPIO_PIN_9 | GPIO_PIN_10 |
+                                GPIO_PIN_11 | GPIO_PIN_12 | GPIO_PIN_13 | GPIO_PIN_14 |
+                                GPIO_PIN_15);
+    default:  return 0u;
+  }
+}
+
+static char app_scan_port_letter(uint8_t i)
+{
+  switch (i)
+  {
+    case 0u:  return 'A';
+    case 1u:  return 'B';
+    case 2u:  return 'C';
+    case 3u:  return 'D';
+    case 4u:  return 'E';
+    case 5u:  return 'F';
+    default:  return 'G';
+  }
+}
+
+static void app_enc_scan_reset(uint32_t now)
+{
+  uint8_t p;
+  uint8_t pin;
+
+  __HAL_RCC_GPIOA_CLK_ENABLE();
+  __HAL_RCC_GPIOB_CLK_ENABLE();
+  __HAL_RCC_GPIOC_CLK_ENABLE();
+  __HAL_RCC_GPIOD_CLK_ENABLE();
+  __HAL_RCC_GPIOE_CLK_ENABLE();
+  __HAL_RCC_GPIOF_CLK_ENABLE();
+  __HAL_RCC_GPIOG_CLK_ENABLE();
+
+  for (p = 0u; p < APP_SCAN_PORTS; p++)
+  {
+    g_scan_prev[p] = (uint16_t)app_scan_port(p)->IDR;
+    for (pin = 0u; pin < 16u; pin++)
+    {
+      g_scan_cnt[p][pin]   = 0u;
+      g_scan_shown[p][pin] = 0u;
+    }
+  }
+  g_enc_scan_tick   = now;
+  g_scan_print_tick = now;
+}
+
+static void app_enc_scan(uint32_t now)
+{
+  uint8_t  p;
+  uint8_t  pin;
+  uint16_t idr;
+  uint16_t diff;
+
+  if (g_enc_scan == 0u)
+  {
+    return;
+  }
+  if ((uint32_t)(now - g_enc_scan_tick) < APP_ENC_POLL_MS)
+  {
+    return;
+  }
+  g_enc_scan_tick = now;
+
+  for (p = 0u; p < APP_SCAN_PORTS; p++)
+  {
+    idr  = (uint16_t)app_scan_port(p)->IDR;
+    diff = (uint16_t)(idr ^ g_scan_prev[p]);
+    if (diff != 0u)
+    {
+      for (pin = 0u; pin < 16u; pin++)
+      {
+        if ((diff & (uint16_t)(1u << pin)) != 0u)
+        {
+          g_scan_cnt[p][pin] = g_scan_cnt[p][pin] + 1u;
+        }
+      }
+      g_scan_prev[p] = idr;
+    }
+  }
+
+  if ((uint32_t)(now - g_scan_print_tick) >= APP_ENC_PRINT_MS)
+  {
+    g_scan_print_tick = now;
+    app_enc_scan_print();
+  }
+}
+
+/* Print only the pins whose change counter moved since the previous line */
+static void app_enc_scan_print(void)
+{
+  uint8_t  p;
+  uint8_t  pin;
+  uint8_t  any;
+  uint16_t skip;
+
+  for (p = 0u; p < APP_SCAN_PORTS; p++)
+  {
+    skip = app_scan_skip(p);
+    any  = 0u;
+    for (pin = 0u; pin < 16u; pin++)
+    {
+      if ((skip & (uint16_t)(1u << pin)) != 0u)
+      {
+        continue;
+      }
+      if (g_scan_cnt[p][pin] != g_scan_shown[p][pin])
+      {
+        any = 1u;
+      }
+    }
+    if (any == 0u)
+    {
+      continue;
+    }
+    uart_printf("[A02] scan %c:", (int)app_scan_port_letter(p));
+    for (pin = 0u; pin < 16u; pin++)
+    {
+      if ((skip & (uint16_t)(1u << pin)) != 0u)
+      {
+        continue;
+      }
+      if (g_scan_cnt[p][pin] != g_scan_shown[p][pin])
+      {
+        g_scan_shown[p][pin] = g_scan_cnt[p][pin];
+        uart_printf(" %u=%lu", (unsigned)pin, (unsigned long)g_scan_cnt[p][pin]);
+      }
+    }
+    uart_printf("\r\n");
+  }
+}
+
+/* Every pin that ever toggled since 'w' was pressed, with its change count */
+static void app_enc_scan_summary(void)
+{
+  uint8_t  p;
+  uint8_t  pin;
+  uint8_t  any;
+  uint16_t skip;
+
+  for (p = 0u; p < APP_SCAN_PORTS; p++)
+  {
+    skip = app_scan_skip(p);
+    any  = 0u;
+    for (pin = 0u; pin < 16u; pin++)
+    {
+      if ((skip & (uint16_t)(1u << pin)) != 0u)
+      {
+        continue;
+      }
+      if (g_scan_cnt[p][pin] != 0u)
+      {
+        any = 1u;
+      }
+    }
+    if (any == 0u)
+    {
+      continue;
+    }
+    uart_printf("[A02] scan-total %c:", (int)app_scan_port_letter(p));
+    for (pin = 0u; pin < 16u; pin++)
+    {
+      if ((skip & (uint16_t)(1u << pin)) != 0u)
+      {
+        continue;
+      }
+      if (g_scan_cnt[p][pin] != 0u)
+      {
+        uart_printf(" %u=%lu", (unsigned)pin, (unsigned long)g_scan_cnt[p][pin]);
+      }
+    }
+    uart_printf("\r\n");
+  }
+}
+
+/* ==========================================================================
  *  USART1 non-blocking byte receive (polled, no interrupt vector; same approach
  *  as uart_getc in bench.c)
  * ========================================================================== */
@@ -1038,6 +1267,21 @@ static void app_handle_cmd(char c)
                   (unsigned long)APP_ENC_PRINT_MS);
       break;
 
+    case 'w':
+      g_enc_scan = (g_enc_scan != 0u) ? 0u : 1u;
+      if (g_enc_scan != 0u)
+      {
+        app_enc_scan_reset(now);
+        uart_printf("[A02] enc pin scan ON: GPIOA..GPIOG, 20 ms sample, every pin that\r\n");
+        uart_printf("[A02] toggles is listed with its change count (turn a wheel to test)\r\n");
+      }
+      else
+      {
+        app_enc_scan_summary();
+        uart_printf("[A02] enc pin scan OFF\r\n");
+      }
+      break;
+
     case '?':
       app_print_help();
       break;
@@ -1075,6 +1319,7 @@ void app_single_wheel_run(void)
     now = HAL_GetTick();
 
     app_encoder_poll(now);
+    app_enc_scan(now);
     if ((g_enc_print != 0u) && ((uint32_t)(now - g_enc_print_tick) >= APP_ENC_PRINT_MS))
     {
       g_enc_print_tick = now;
@@ -1122,6 +1367,13 @@ void app_single_wheel_run(void)
  *  i           print the four encoder counters (counts since the last 'y')
  *  y           zero the four encoder counters
  *  o           toggle the 500 ms periodic encoder counter print
+ *  w           toggle the raw pin scan of GPIOA..GPIOG: every pin is sampled every 20 ms
+ *              and a 500 ms line lists the pins whose level changed, with a per-pin
+ *              change counter (PA9/PA10 skipped, they carry the console). Driving or
+ *              hand-turning a wheel must toggle that wheel's A/B pins; if the expected
+ *              pins stay silent while other pins count, the wire is on the wrong hole
+ *              and the scan names the pin that actually receives it. Pressing 'w' again
+ *              prints the totals seen since the scan started.
  *
  *  Encoders: LS_F=TIM3(PB4/PB5, partial remap)  RS_F=TIM8(PC6/PC7, no remap)
  *            LS_R=TIM2(PA0/PA1, no remap)       RS_R=TIM4(PB6/PB7, no remap)
