@@ -54,17 +54,19 @@
 #define OMNINAV_APP_DUTY_MAX 50u        /* output limit: 50% by default (macro adjustable, A-02 starts conservative) */
 #endif
 
-#define APP_VERSION          "v0.8"   /* v0.8: four quadrature encoders readable on the console ('i'/'o'/'y') */
+#define APP_VERSION          "v0.9"   /* v0.9: encoder pins regrouped per the board silkscreen (LS_F=PB4/PB5, RS_F=PC6/PC7, LS_R=PA0/PA1, RS_R=PB6/PB7) */
 #define APP_DUTY_STEP        5u         /* key duty step 5% */
 #define APP_CTRL_PERIOD_MS   20u        /* 20 ms scheduling skeleton */
 #define APP_STATUS_MS        500u       /* periodic status print */
 #define APP_PWM_ARR          3599u      /* 72MHz/(0+1)/(3599+1) = 20.000 kHz, same as bench.c */
 #define APP_DIR_SETTLE_MS    5u         /* direction dead-time: output only after 5 ms of PWM=0 */
 
-/* Encoder readout (A-02 v0.8). Timer/pin assignment follows
- * 电路连接/编码器接线交付单.md section 2:
- *   LS_F PA0/PA1 = TIM2_CH1/CH2 (no remap)   RS_F PB4/PB5 = TIM3_CH1/CH2 (partial remap)
- *   LS_R PD12/PD13 = TIM4_CH1/CH2 (full remap) RS_R PC6/PC7 = TIM8_CH1/CH2 (no remap)
+/* Encoder readout (A-02 v0.8, pins regrouped in v0.9). The assignment below was
+ * chosen on 2026-12-06 from the Elite-board silkscreen photo: six of the eight
+ * pins sit on the LEFT 2xN header (PB3|PB4, PB5|PB6, PB7|PB8 and PC6|PC7), and only
+ * PA0/PA1 live on the right header (AD/DA area). Timer choice per wheel:
+ *   LS_F PB4/PB5 = TIM3_CH1/CH2 (partial remap)  RS_F PC6/PC7 = TIM8_CH1/CH2 (no remap)
+ *   LS_R PA0/PA1 = TIM2_CH1/CH2 (no remap)       RS_R PB6/PB7 = TIM4_CH1/CH2 (no remap)
  * The counter is 16-bit, so it is polled every 20 ms and the signed delta is folded
  * into a 32-bit accumulator; no interrupt is used and no encoder flag is touched. */
 #define APP_ENC_POLL_MS      20u        /* 20 ms poll, same cadence as the speed loop of plan A-3 */
@@ -265,8 +267,8 @@ static void app_print_help(void)
   uart_printf("[A02] enc : i = print the four encoder counters now   y = zero them\r\n");
   uart_printf("[A02]       o = toggle a %lu ms periodic counter print\r\n",
               (unsigned long)APP_ENC_PRINT_MS);
-  uart_printf("[A02]       TIM2=LS_F(PA0/PA1) TIM3=RS_F(PB4/PB5) TIM4=LS_R(PD12/PD13)\r\n");
-  uart_printf("[A02]       TIM8=RS_R(PC6/PC7); 20 ms poll, 16-bit wrap folded\r\n");
+  uart_printf("[A02]       TIM3=LS_F(PB4/PB5) TIM8=RS_F(PC6/PC7) TIM2=LS_R(PA0/PA1)\r\n");
+  uart_printf("[A02]       TIM4=RS_R(PB6/PB7); 20 ms poll, 16-bit wrap folded\r\n");
   uart_printf("[A02] run : '+' to 10..20%% -> 'g' -> send 'k' every <=100 ms\r\n");
   uart_printf("[A02] stop: stop sending 'k' -> output revoked within %lu ms\r\n",
               (unsigned long)OMNINAV_CMD_TIMEOUT_MS);
@@ -284,7 +286,7 @@ static void app_print_banner(void)
   uart_printf("[A02]         3=LS_R(PE13/PD0,PD1) 4=RS_R(PE14/PD8,PD9)  a=ALL FOUR\r\n");
   uart_printf("[A02] calib : per-wheel polarity from the lifted-chassis run (2026-12-05)\r\n");
   uart_printf("[A02]         'd' = RAW/ON calibration toggle; RAW drives IN1 high directly\r\n");
-  uart_printf("[A02] enc   : TIM2/TIM3/TIM4/TIM8 = LS_F/RS_F/LS_R/RS_R, 20 ms poll\r\n");
+  uart_printf("[A02] enc   : LS_F=TIM3(PB4/PB5) RS_F=TIM8(PC6/PC7) LS_R=TIM2(PA0/PA1) RS_R=TIM4(PB6/PB7)\r\n");
   uart_printf("[A02]         'i' print  'y' zero  'o' periodic print every %lu ms\r\n",
               (unsigned long)APP_ENC_PRINT_MS);
   uart_printf("[A02] port  : USART1 debug (single-char); frozen USART2 NOT touched\r\n");
@@ -570,7 +572,7 @@ static void app_encoder_init(void)
 {
   GPIO_InitTypeDef        gpio = {0};
   TIM_Encoder_InitTypeDef enc  = {0};
-  TIM_TypeDef            *inst[4] = { TIM2, TIM3, TIM4, TIM8 };
+  TIM_TypeDef            *inst[4] = { TIM3, TIM8, TIM2, TIM4 };
   uint8_t                 i;
 
   __HAL_RCC_GPIOA_CLK_ENABLE();
@@ -582,31 +584,34 @@ static void app_encoder_init(void)
   __HAL_RCC_TIM8_CLK_ENABLE();
 
   /* PB4 is NJTRST: keep SWD (ST-Link still works) but release the JTAG pins,
-   * otherwise the RS_F encoder channel never reaches TIM3 */
+   * otherwise the LS_F encoder channel never reaches TIM3 */
   __HAL_AFIO_REMAP_SWJ_NOJTAG();
 
   gpio.Mode  = GPIO_MODE_INPUT;
   gpio.Pull  = GPIO_NOPULL;          /* the encoder already carries its own shaping pull-ups */
   gpio.Speed = GPIO_SPEED_FREQ_HIGH;
 
-  /* LS_F: PA0/PA1 = TIM2_CH1/CH2, no remap. PA0 is also KEY_UP with a 10k pull-down */
-  gpio.Pin = (uint16_t)(GPIO_PIN_0 | GPIO_PIN_1);
-  HAL_GPIO_Init(GPIOA, &gpio);
-
-  /* RS_F: PB4/PB5 = TIM3_CH1/CH2, partial remap. PB5 is LED0 on the Elite board, so
-   * LED0 stops working while the encoder is connected (expected, documented) */
+  /* LS_F: PB4/PB5 = TIM3_CH1/CH2, partial remap. PB4 is NJTRST and PB5 is LED0 on
+   * the Elite board, so LED0 stops working while the encoder is connected (expected,
+   * documented); SWD stays usable thanks to SWJ_NOJTAG above */
   __HAL_AFIO_REMAP_TIM3_PARTIAL();
   gpio.Pin = (uint16_t)(GPIO_PIN_4 | GPIO_PIN_5);
   HAL_GPIO_Init(GPIOB, &gpio);
 
-  /* LS_R: PD12/PD13 = TIM4_CH1/CH2, full remap */
-  __HAL_AFIO_REMAP_TIM4_ENABLE();
-  gpio.Pin = (uint16_t)(GPIO_PIN_12 | GPIO_PIN_13);
-  HAL_GPIO_Init(GPIOD, &gpio);
-
-  /* RS_R: PC6/PC7 = TIM8_CH1/CH2, no remap */
+  /* RS_F: PC6/PC7 = TIM8_CH1/CH2, no remap (left header, around row 11) */
   gpio.Pin = (uint16_t)(GPIO_PIN_6 | GPIO_PIN_7);
   HAL_GPIO_Init(GPIOC, &gpio);
+
+  /* LS_R: PA0/PA1 = TIM2_CH1/CH2, no remap. PA0 is also KEY_UP with a 10k pull-down:
+   * do not press KEY_UP while the encoder is wired, it would drive 3.3 V into PA0 */
+  gpio.Pin = (uint16_t)(GPIO_PIN_0 | GPIO_PIN_1);
+  HAL_GPIO_Init(GPIOA, &gpio);
+
+  /* RS_R: PB6/PB7 = TIM4_CH1/CH2, no remap. PB6/PB7 also carry the on-board 24C02
+   * I2C bus; the EEPROM is never addressed, so its open-drain pins stay idle and the
+   * encoder push-pull outputs drive them without conflict */
+  gpio.Pin = (uint16_t)(GPIO_PIN_6 | GPIO_PIN_7);
+  HAL_GPIO_Init(GPIOB, &gpio);
 
   enc.EncoderMode  = TIM_ENCODERMODE_TI12;
   enc.IC1Polarity  = TIM_ICPOLARITY_RISING;
@@ -1118,10 +1123,12 @@ void app_single_wheel_run(void)
  *  y           zero the four encoder counters
  *  o           toggle the 500 ms periodic encoder counter print
  *
- *  Encoders: TIM2=LS_F(PA0/PA1) TIM3=RS_F(PB4/PB5, partial remap)
- *            TIM4=LS_R(PD12/PD13, full remap) TIM8=RS_R(PC6/PC7)
+ *  Encoders: LS_F=TIM3(PB4/PB5, partial remap)  RS_F=TIM8(PC6/PC7, no remap)
+ *            LS_R=TIM2(PA0/PA1, no remap)       RS_R=TIM4(PB6/PB7, no remap)
  *            quadrature TI12, 20 ms poll, 16-bit wrap folded into int32.
  *            JTAG is disabled and SWD kept, otherwise PB4 stays reserved.
+ *            PB5 drives LED0, PB6/PB7 also carry the 24C02 I2C bus (idle, untouched),
+ *            PA0 is shared with KEY_UP (do not press it while the encoder is wired).
  *
  *  State machine: DISABLED --g--> ARMED --duty>0 and heartbeat fresh--> RUNNING
  *                 RUNNING --timeout--> DISABLED (latched, needs 'g' to re-enable)
