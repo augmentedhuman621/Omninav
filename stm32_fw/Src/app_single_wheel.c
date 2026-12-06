@@ -54,7 +54,7 @@
 #define OMNINAV_APP_DUTY_MAX 50u        /* output limit: 50% by default (macro adjustable, A-02 starts conservative) */
 #endif
 
-#define APP_VERSION          "v0.14"  /* v0.14: raw level dump of every motor pin (separates MCU from TB6612) */
+#define APP_VERSION          "v0.15"  /* v0.15: level dump forces 100% duty, so a PWM pin must read 1 */
 #define APP_DUTY_STEP        5u         /* key duty step 5% */
 #define APP_CTRL_PERIOD_MS   20u        /* 20 ms scheduling skeleton */
 #define APP_STATUS_MS        500u       /* periodic status print */
@@ -208,26 +208,50 @@ static void app_revoke_timeout(uint32_t now);
  * at duty 100% the PWM pin reads 1, at 0% it reads 0. */
 static void app_print_levels(void)
 {
+  static const uint32_t ch[4] = { TIM_CHANNEL_1, TIM_CHANNEL_2, TIM_CHANNEL_3, TIM_CHANNEL_4 };
+  uint32_t saved[4];
+  uint8_t  lvl[13];
+  uint8_t  i;
+  volatile uint32_t d;
+
+  /* v0.15: force every channel to 100% duty for a moment. A working PWM output
+   * then sits at a constant high level, which the pin read-back can see. The
+   * old dump sampled a 50% waveform and always caught it low. */
+  for (i = 0u; i < 4u; i++)
+  {
+    saved[i] = __HAL_TIM_GET_COMPARE(&htim1_app, ch[i]);
+    __HAL_TIM_SET_COMPARE(&htim1_app, ch[i], APP_PWM_ARR + 1u);
+  }
+  for (d = 0u; d < 2000u; d++)
+  {
+  }
+  lvl[0] = (uint8_t)HAL_GPIO_ReadPin(GPIOE, GPIO_PIN_7);
+  lvl[1] = (uint8_t)HAL_GPIO_ReadPin(GPIOE, GPIO_PIN_8);
+  lvl[2] = (uint8_t)HAL_GPIO_ReadPin(GPIOE, GPIO_PIN_9);
+  lvl[3] = (uint8_t)HAL_GPIO_ReadPin(GPIOE, GPIO_PIN_10);
+  lvl[4] = (uint8_t)HAL_GPIO_ReadPin(GPIOE, GPIO_PIN_11);
+  lvl[5] = (uint8_t)HAL_GPIO_ReadPin(GPIOE, GPIO_PIN_12);
+  lvl[6] = (uint8_t)HAL_GPIO_ReadPin(GPIOE, GPIO_PIN_13);
+  lvl[7] = (uint8_t)HAL_GPIO_ReadPin(GPIOE, GPIO_PIN_14);
+  lvl[8] = (uint8_t)HAL_GPIO_ReadPin(GPIOE, GPIO_PIN_15);
+  lvl[9] = (uint8_t)HAL_GPIO_ReadPin(GPIOD, GPIO_PIN_0);
+  lvl[10] = (uint8_t)HAL_GPIO_ReadPin(GPIOD, GPIO_PIN_1);
+  lvl[11] = (uint8_t)HAL_GPIO_ReadPin(GPIOD, GPIO_PIN_8);
+  lvl[12] = (uint8_t)HAL_GPIO_ReadPin(GPIOD, GPIO_PIN_9);
+  for (i = 0u; i < 4u; i++)
+  {
+    __HAL_TIM_SET_COMPARE(&htim1_app, ch[i], saved[i]);
+  }
+
   uart_printf("[A02] lvl PE7=%u PE8=%u PE9=%u PE10=%u PE11=%u PE12=%u PE13=%u PE14=%u PE15=%u\r\n",
-              (unsigned)HAL_GPIO_ReadPin(GPIOE, GPIO_PIN_7),
-              (unsigned)HAL_GPIO_ReadPin(GPIOE, GPIO_PIN_8),
-              (unsigned)HAL_GPIO_ReadPin(GPIOE, GPIO_PIN_9),
-              (unsigned)HAL_GPIO_ReadPin(GPIOE, GPIO_PIN_10),
-              (unsigned)HAL_GPIO_ReadPin(GPIOE, GPIO_PIN_11),
-              (unsigned)HAL_GPIO_ReadPin(GPIOE, GPIO_PIN_12),
-              (unsigned)HAL_GPIO_ReadPin(GPIOE, GPIO_PIN_13),
-              (unsigned)HAL_GPIO_ReadPin(GPIOE, GPIO_PIN_14),
-              (unsigned)HAL_GPIO_ReadPin(GPIOE, GPIO_PIN_15));
+              (unsigned)lvl[0], (unsigned)lvl[1], (unsigned)lvl[2], (unsigned)lvl[3],
+              (unsigned)lvl[4], (unsigned)lvl[5], (unsigned)lvl[6], (unsigned)lvl[7],
+              (unsigned)lvl[8]);
   uart_printf("[A02] lvl PD0=%u PD1=%u PD8=%u PD9=%u\r\n",
-              (unsigned)HAL_GPIO_ReadPin(GPIOD, GPIO_PIN_0),
-              (unsigned)HAL_GPIO_ReadPin(GPIOD, GPIO_PIN_1),
-              (unsigned)HAL_GPIO_ReadPin(GPIOD, GPIO_PIN_8),
-              (unsigned)HAL_GPIO_ReadPin(GPIOD, GPIO_PIN_9));
+              (unsigned)lvl[9], (unsigned)lvl[10], (unsigned)lvl[11], (unsigned)lvl[12]);
   uart_printf("[A02] ccr ch1=%lu ch2=%lu ch3=%lu ch4=%lu arr=%lu stby=%s\r\n",
-              (unsigned long)__HAL_TIM_GET_COMPARE(&htim1_app, TIM_CHANNEL_1),
-              (unsigned long)__HAL_TIM_GET_COMPARE(&htim1_app, TIM_CHANNEL_2),
-              (unsigned long)__HAL_TIM_GET_COMPARE(&htim1_app, TIM_CHANNEL_3),
-              (unsigned long)__HAL_TIM_GET_COMPARE(&htim1_app, TIM_CHANNEL_4),
+              (unsigned long)saved[0], (unsigned long)saved[1],
+              (unsigned long)saved[2], (unsigned long)saved[3],
               (unsigned long)(APP_PWM_ARR + 1u),
               (g_state == APP_ST_DISABLED) ? "0" : "1");
 }
