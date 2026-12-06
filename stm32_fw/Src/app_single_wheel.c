@@ -54,7 +54,7 @@
 #define OMNINAV_APP_DUTY_MAX 50u        /* output limit: 50% by default (macro adjustable, A-02 starts conservative) */
 #endif
 
-#define APP_VERSION          "v0.12"  /* v0.12: pin scan extended to every GPIO port A..G */
+#define APP_VERSION          "v0.14"  /* v0.14: raw level dump of every motor pin (separates MCU from TB6612) */
 #define APP_DUTY_STEP        5u         /* key duty step 5% */
 #define APP_CTRL_PERIOD_MS   20u        /* 20 ms scheduling skeleton */
 #define APP_STATUS_MS        500u       /* periodic status print */
@@ -203,6 +203,35 @@ static void app_output_armed(void);
 static void app_output_running(void);
 static int  app_getc(char *c);
 static void app_revoke_timeout(uint32_t now);
+/* v0.14: dump the live level of every motor pin. That separates "the MCU is
+ * not driving" from "the TB6612 module is not switching" without a meter:
+ * at duty 100% the PWM pin reads 1, at 0% it reads 0. */
+static void app_print_levels(void)
+{
+  uart_printf("[A02] lvl PE7=%u PE8=%u PE9=%u PE10=%u PE11=%u PE12=%u PE13=%u PE14=%u PE15=%u\r\n",
+              (unsigned)HAL_GPIO_ReadPin(GPIOE, GPIO_PIN_7),
+              (unsigned)HAL_GPIO_ReadPin(GPIOE, GPIO_PIN_8),
+              (unsigned)HAL_GPIO_ReadPin(GPIOE, GPIO_PIN_9),
+              (unsigned)HAL_GPIO_ReadPin(GPIOE, GPIO_PIN_10),
+              (unsigned)HAL_GPIO_ReadPin(GPIOE, GPIO_PIN_11),
+              (unsigned)HAL_GPIO_ReadPin(GPIOE, GPIO_PIN_12),
+              (unsigned)HAL_GPIO_ReadPin(GPIOE, GPIO_PIN_13),
+              (unsigned)HAL_GPIO_ReadPin(GPIOE, GPIO_PIN_14),
+              (unsigned)HAL_GPIO_ReadPin(GPIOE, GPIO_PIN_15));
+  uart_printf("[A02] lvl PD0=%u PD1=%u PD8=%u PD9=%u\r\n",
+              (unsigned)HAL_GPIO_ReadPin(GPIOD, GPIO_PIN_0),
+              (unsigned)HAL_GPIO_ReadPin(GPIOD, GPIO_PIN_1),
+              (unsigned)HAL_GPIO_ReadPin(GPIOD, GPIO_PIN_8),
+              (unsigned)HAL_GPIO_ReadPin(GPIOD, GPIO_PIN_9));
+  uart_printf("[A02] ccr ch1=%lu ch2=%lu ch3=%lu ch4=%lu arr=%lu stby=%s\r\n",
+              (unsigned long)__HAL_TIM_GET_COMPARE(&htim1_app, TIM_CHANNEL_1),
+              (unsigned long)__HAL_TIM_GET_COMPARE(&htim1_app, TIM_CHANNEL_2),
+              (unsigned long)__HAL_TIM_GET_COMPARE(&htim1_app, TIM_CHANNEL_3),
+              (unsigned long)__HAL_TIM_GET_COMPARE(&htim1_app, TIM_CHANNEL_4),
+              (unsigned long)(APP_PWM_ARR + 1u),
+              (g_state == APP_ST_DISABLED) ? "0" : "1");
+}
+
 static void app_handle_cmd(char c);
 static void app_tick_20ms(uint32_t now);
 
@@ -741,9 +770,8 @@ static uint16_t app_scan_skip(uint8_t i)
   {
     case 0u:  return (uint16_t)(GPIO_PIN_9 | GPIO_PIN_10);           /* USART1 TX/RX */
     case 3u:  return (uint16_t)(GPIO_PIN_0 | GPIO_PIN_1 | GPIO_PIN_8 | GPIO_PIN_9);
-    case 4u:  return (uint16_t)(GPIO_PIN_7 | GPIO_PIN_8 | GPIO_PIN_9 | GPIO_PIN_10 |
-                                GPIO_PIN_11 | GPIO_PIN_12 | GPIO_PIN_13 | GPIO_PIN_14 |
-                                GPIO_PIN_15);
+    case 4u:  return 0u;   /* v0.13: motor PWM pins are visible too, which shows */
+                           /* whether the MCU really drives channel 1/2 */
     default:  return 0u;
   }
 }
@@ -1280,6 +1308,10 @@ static void app_handle_cmd(char c)
         app_enc_scan_summary();
         uart_printf("[A02] enc pin scan OFF\r\n");
       }
+      break;
+
+    case 'x':
+      app_print_levels();
       break;
 
     case '?':
