@@ -54,7 +54,7 @@
 #define OMNINAV_APP_DUTY_MAX 50u        /* output limit: 50% by default (macro adjustable, A-02 starts conservative) */
 #endif
 
-#define APP_VERSION          "v0.17"  /* v0.17: per-wheel encoder sign so forward always counts up */
+#define APP_VERSION          "v0.23"  /* v0.23: measured plant feed-forward + symmetric I */
 #define APP_DUTY_STEP        5u         /* key duty step 5% */
 #define APP_CTRL_PERIOD_MS   20u        /* 20 ms scheduling skeleton */
 #define APP_STATUS_MS        500u       /* periodic status print */
@@ -171,6 +171,26 @@ static uint32_t    g_enc_poll_tick;       /* last 20 ms encoder poll */
  * which is what the odometry and the PIDs assume. */
 static const int8_t k_enc_sign[4] = { -1, 1, 1, -1 };
 static uint32_t    g_enc_print_tick;      /* last periodic counter print */
+
+/* ---- closed-loop speed control (A-02 v0.20), implementation further down ---- */
+#define APP_CL_Q8                 256   /* fixed point: 1.0 == 256 */
+#define APP_CL_KP_Q8              128   /* 0.5  duty-% per count of error */
+#define APP_CL_KI_Q8              20    /* 0.078 duty-% per count*20 ms of integral */
+#define APP_CL_KD_Q8              0     /* derivative not used yet */
+/* Feed-forward from the plant curve measured on the bench 2026-12-06 (open loop,
+ * straight mode, 10..45% duty, 165 samples):  speed[mm/s] = 6.26 * duty[%] - 13.2.
+ * Inverted: duty = (v + 13.2) / 6.26, i.e. a slope of 0.16 duty-% per mm/s plus a
+ * 2.1 duty-% dead-band bias. */
+#define APP_CL_FF_Q8_PER_MM_S     41    /* 0.16 duty-% per mm/s, Q8 */
+#define APP_CL_FF_Q8_BIAS         540   /* 2.1 duty-% of break-away bias, Q8 */
+#define APP_CL_TARGET_Q8_PER_MM_S 54    /* (10505/50)*256 = 53.8 counts/20 ms per mm/s */
+static int32_t     g_enc_delta[4];        /* signed counts of the last 20 ms window */
+static int32_t     g_cl_integ[4];         /* PI integral, in Q8 counts*20 ms */
+static int32_t     g_cl_duty[4];          /* PI output in duty-% (signed) */
+static uint8_t     g_cl;                  /* 1 = the PI loop owns the output */
+static int32_t     g_speed_mm_s;          /* closed-loop speed target, mm/s */
+static uint8_t     g_speed_entry;         /* 1 = collecting the digits after 'v' */
+static uint16_t    g_speed_accum;         /* digits collected so far */
 #define APP_SCAN_PORTS   7u             /* GPIOA..GPIOG are scanned by 'w' */
 static uint8_t     g_enc_scan;            /* 1 = raw pin scan of GPIOA/B/C is on */
 static uint16_t    g_scan_prev[APP_SCAN_PORTS];      /* last sampled IDR per port */
@@ -189,6 +209,9 @@ static void app_encoder_init(void);
 static void app_encoder_poll(uint32_t now);
 static void app_encoder_print(void);
 static void app_encoder_zero(void);
+static void app_cl_reset(void);
+static void app_cl_step(void);
+static void app_cl_apply(void);
 static GPIO_TypeDef *app_scan_port(uint8_t i);
 static char app_scan_port_letter(uint8_t i);
 static void app_enc_scan_reset(uint32_t now);
@@ -203,6 +226,7 @@ static const char *app_target_name(void);
 static const char *app_mode_name(void);
 static int8_t app_wheel_effect(uint8_t i);
 static void app_drive_wheel(uint8_t i);
+static void app_drive_wheel_dir(uint8_t i, int8_t dir);
 static void app_pwm_all(uint32_t ccr);
 static void app_dir_all_off(void);
 static void app_output_disabled(void);
@@ -344,6 +368,9 @@ static void app_print_help(void)
   uart_printf("[A02]       TIM4=RS_R(PD12/PD13); 20 ms poll, 16-bit wrap folded\r\n");
   uart_printf("[A02]       w = scan every GPIOA..GPIOG pin: lists the pins that toggle, so\r\n");
   uart_printf("[A02]           you can see whether (and where) an encoder's A/B arrive\r\n");
+  uart_printf("[A02] cl : 'v' + digits + Enter = closed-loop speed target in mm/s\r\n");
+  uart_printf("[A02]       'v0' stops, 'u' = back to open loop   PI kp=%ld/256 ki=%ld/256\r\n",
+              (long)APP_CL_KP_Q8, (long)APP_CL_KI_Q8);
   uart_printf("[A02] run : '+' to 10..20%% -> 'g' -> send 'k' every <=100 ms\r\n");
   uart_printf("[A02] stop: stop sending 'k' -> output revoked within %lu ms\r\n",
               (unsigned long)OMNINAV_CMD_TIMEOUT_MS);
@@ -394,6 +421,15 @@ static void app_print_status(void)
               (unsigned long)age,
               (g_last_cmd != 0) ? g_last_cmd : '-',
               (unsigned long)g_last_revoke_ms);
+
+  if (g_cl != 0u)
+  {
+    uart_printf("[A02] cl target=%ld mm/s (%ld counts/20 ms) duty=%ld%%/%ld%%/%ld%%/%ld%%\r\n",
+                (long)g_speed_mm_s,
+                (long)((g_speed_mm_s * APP_CL_TARGET_Q8_PER_MM_S) / APP_CL_Q8),
+                (long)g_cl_duty[0], (long)g_cl_duty[1],
+                (long)g_cl_duty[2], (long)g_cl_duty[3]);
+  }
 }
 
 /* ==========================================================================
@@ -461,11 +497,10 @@ static int8_t app_wheel_effect(uint8_t i)
  * (k_calib_inv), then the operator's runtime invert ('5'..'8').
  * IN1 high is "forward" only on the left side of this chassis, hence the two XORs.
  */
-static void app_drive_wheel(uint8_t i)
+static void app_drive_wheel_dir(uint8_t i, int8_t dir)
 {
   const app_wheel_t *w   = &k_wheel[i];
-  int8_t             eff = app_wheel_effect(i);
-  uint8_t            in1 = (uint8_t)((eff > 0) ? 1u : 0u);
+  uint8_t            in1 = (uint8_t)((dir > 0) ? 1u : 0u);
 
   if (k_calib_inv[i] != 0u)
   {
@@ -486,6 +521,12 @@ static void app_drive_wheel(uint8_t i)
   {
     HAL_GPIO_WritePin(w->port, w->in2, GPIO_PIN_SET);
   }
+}
+
+/* Open-loop call sites: the direction comes from the chassis mode alone */
+static void app_drive_wheel(uint8_t i)
+{
+  app_drive_wheel_dir(i, app_wheel_effect(i));
 }
 
 /* Safe state: STBY=0 -> TB6612 full bridge high-Z (coast, not brake), PWM=0, IN=0 */
@@ -509,6 +550,12 @@ static void app_output_running(void)
 {
   uint32_t ccr;
   uint8_t  i;
+
+  if (g_cl != 0u)
+  {
+    app_cl_apply();      /* closed loop: the PI duties own direction and PWM */
+    return;
+  }
 
   ccr = ((uint32_t)g_duty * (APP_PWM_ARR + 1u)) / 100u;
 
@@ -541,6 +588,120 @@ static void app_output_running(void)
   app_drive_wheel(g_wheel);
   HAL_GPIO_WritePin(GPIOE, APP_STBY_PIN, GPIO_PIN_SET);
   __HAL_TIM_SET_COMPARE(&htim1_app, k_wheel[g_wheel].ch, ccr);
+}
+
+/* ==========================================================================
+ *  Closed-loop speed control (A-02 v0.20)
+ *
+ *  'v<mm/s>' + Enter sets the wheel speed target. The same magnitude goes to every
+ *  wheel of the current target set; the chassis mode (f/r/l/c/j/n) supplies each
+ *  wheel's sign through app_wheel_effect(), so straight/spin/strafe all work.
+ *  The PI loop runs on the 20 ms encoder window: measured = counts of that window,
+ *  target = mm/s * (10505 counts/m / 50 windows per s), both in Q8. The output is a
+ *  duty in percent (Q8) clamped to OMNINAV_APP_DUTY_MAX, so the existing safety
+ *  limits (STBY, heartbeat timeout, direction dead-time) still apply unchanged.
+ *
+ *  Bench plant gain measured 2026-12-06: at 15% duty a wheel turns ~69 mm/s, i.e.
+ *  ~4.6 mm/s per 1% duty. A pure PI loop was too slow to walk the duty up from 0, so
+ *  the loop also runs a feed-forward term of 0.219 duty-% per mm/s (the inverse of
+ *  that gain); the PI then only trims the residual. Integral clamped, no D term yet.
+ * ========================================================================== */
+
+static void app_cl_reset(void)
+{
+  uint8_t i;
+
+  for (i = 0u; i < 4u; i++)
+  {
+    g_cl_integ[i]  = 0;
+    g_cl_duty[i]   = 0;
+    g_enc_delta[i] = 0;
+  }
+}
+
+static void app_cl_step(void)
+{
+  int32_t target_q8;
+  int32_t out_max_q8;
+  int32_t integ_max;
+  int32_t ff_q8;
+  uint8_t i;
+
+  target_q8  = (int32_t)g_speed_mm_s * APP_CL_TARGET_Q8_PER_MM_S;
+  out_max_q8 = (int32_t)OMNINAV_APP_DUTY_MAX * APP_CL_Q8;
+  integ_max  = (out_max_q8 * APP_CL_Q8) / APP_CL_KI_Q8;
+  ff_q8      = (g_speed_mm_s > 0) ? ((int32_t)g_speed_mm_s * APP_CL_FF_Q8_PER_MM_S + APP_CL_FF_Q8_BIAS) : 0;
+
+  for (i = 0u; i < 4u; i++)
+  {
+    int32_t err;
+    int32_t integ;
+    int32_t out_q8;
+    int32_t meas_q8;
+
+    /* Work on the MAGNITUDE the chassis mode asked for: a reverse or a spin mode
+     * makes some wheels turn against their "forward" sense, so fold the chassis
+     * effect into the measurement instead of letting the error change sign. */
+    meas_q8 = (int32_t)app_wheel_effect(i) * g_enc_delta[i] * APP_CL_Q8;
+
+    err    = target_q8 - meas_q8;
+    integ  = g_cl_integ[i] + err;
+
+    if (integ > integ_max)
+    {
+      integ = integ_max;
+    }
+    if (integ < -integ_max)
+    {
+      integ = -integ_max;             /* symmetric: the loop may trim the feed-forward down */
+    }
+    g_cl_integ[i] = integ;
+
+    out_q8 = ff_q8 + (((APP_CL_KP_Q8 * err) + (APP_CL_KI_Q8 * integ)) / APP_CL_Q8);
+
+    if (out_q8 > out_max_q8)
+    {
+      out_q8 = out_max_q8;
+    }
+    if (out_q8 < 0)
+    {
+      out_q8 = 0;
+    }
+    g_cl_duty[i] = out_q8 / APP_CL_Q8;
+  }
+}
+
+/* Only the selected target set is driven; the others are braked (PWM=0, dir=0). */
+static void app_cl_apply(void)
+{
+  uint8_t i;
+  uint8_t pair_idx;
+
+  app_pwm_all(0u);
+  app_dir_all_off();
+
+  /* dead-time between a direction change and the next PWM edge is handled by the
+   * state machine: it re-issues this block 20 ms after the output was dropped */
+  pair_idx = (g_pair == 1u) ? 0u : ((g_pair == 2u) ? 1u : 0xFFu);
+
+  for (i = 0u; i < 4u; i++)
+  {
+    int32_t duty = g_cl_duty[i];
+
+    if ((g_pair != 0u) && (i != pair_idx) && (i != (uint8_t)(pair_idx + 2u)))
+    {
+      continue;
+    }
+    if ((g_pair == 0u) && (g_all == 0u) && (i != g_wheel))
+    {
+      continue;
+    }
+
+    HAL_GPIO_WritePin(GPIOE, APP_STBY_PIN, GPIO_PIN_SET);
+    app_drive_wheel_dir(i, app_wheel_effect(i));   /* direction = chassis mode */
+    __HAL_TIM_SET_COMPARE(&htim1_app, k_wheel[i].ch,
+                          ((uint32_t)duty * (APP_PWM_ARR + 1u)) / 100u);
+  }
 }
 
 /* ==========================================================================
@@ -739,7 +900,8 @@ static void app_encoder_poll(uint32_t now)
     /* unsigned 16-bit subtraction then a signed cast: correct across the wrap */
     delta          = (int16_t)(uint16_t)(raw - g_enc_last[i]);
     g_enc_last[i]  = raw;
-    g_enc_count[i] = g_enc_count[i] + (int32_t)k_enc_sign[i] * (int32_t)delta;
+    g_enc_delta[i] = (int32_t)k_enc_sign[i] * (int32_t)delta;   /* this 20 ms window */
+    g_enc_count[i] = g_enc_count[i] + g_enc_delta[i];
   }
 }
 
@@ -1013,6 +1175,10 @@ static void app_revoke_timeout(uint32_t now)
   dt = now - g_last_cmd_tick;
   g_last_revoke_ms = dt;
   g_duty           = 0u;
+  g_speed_mm_s     = 0;
+  g_cl             = 0u;
+  g_speed_entry    = 0u;
+  app_cl_reset();
   g_state          = APP_ST_DISABLED;
   app_output_disabled();
 
@@ -1040,9 +1206,9 @@ static void app_tick_20ms(uint32_t now)
 
     case APP_ST_ARMED:
       app_output_armed();
-      if (g_duty == 0u)
+      if ((g_duty == 0u) && (g_speed_mm_s == 0u))
       {
-        break;                                  /* duty 0: do not start */
+        break;                                  /* no duty and no speed target: do not start */
       }
       if (age >= OMNINAV_CMD_TIMEOUT_MS)
       {
@@ -1067,7 +1233,7 @@ static void app_tick_20ms(uint32_t now)
       {
         app_revoke_timeout(now);
       }
-      else if (g_duty == 0u)
+      else if ((g_duty == 0u) && (g_speed_mm_s == 0u))
       {
         g_state = APP_ST_ARMED;
         app_output_armed();
@@ -1075,6 +1241,10 @@ static void app_tick_20ms(uint32_t now)
       }
       else
       {
+        if (g_cl != 0u)
+        {
+          app_cl_step();
+        }
         app_output_running();
       }
       break;
@@ -1088,6 +1258,31 @@ static void app_tick_20ms(uint32_t now)
 static void app_handle_cmd(char c)
 {
   uint32_t now;
+
+  /* 'v' starts a decimal speed entry; the digits are committed by Enter (or by any
+   * non-digit). The value is the closed-loop target in mm/s; 0 stops and hands the
+   * chassis back to the open-loop duty commands. */
+  if (g_speed_entry != 0u)
+  {
+    if ((c >= '0') && (c <= '9'))
+    {
+      if (g_speed_accum < 10000u)
+      {
+        g_speed_accum = (uint16_t)((g_speed_accum * 10u) + (uint16_t)(c - '0'));
+      }
+      return;
+    }
+
+    g_speed_entry = 0u;
+    g_speed_mm_s  = (int32_t)g_speed_accum;
+    g_cl          = (g_speed_mm_s > 0) ? 1u : 0u;
+    app_cl_reset();
+    uart_printf("[A02] cl: target %ld mm/s %s, %ld counts per 20 ms window\r\n",
+                (long)g_speed_mm_s,
+                (g_cl != 0u) ? "ON" : "OFF (open loop)",
+                (long)((g_speed_mm_s * APP_CL_TARGET_Q8_PER_MM_S) / APP_CL_Q8));
+    return;
+  }
 
   if ((c == '\r') || (c == '\n'))
   {
@@ -1290,7 +1485,9 @@ static void app_handle_cmd(char c)
       break;
 
     case 'b':
-      g_duty = 0u;
+      g_duty       = 0u;
+      g_speed_mm_s = 0;
+      app_cl_reset();
       if (g_state == APP_ST_DISABLED)
       {
         g_state = APP_ST_ARMED;
@@ -1300,10 +1497,27 @@ static void app_handle_cmd(char c)
       break;
 
     case 's':
-      g_duty  = 0u;
-      g_state = APP_ST_DISABLED;
+      g_duty       = 0u;
+      g_speed_mm_s = 0;
+      g_cl         = 0u;
+      app_cl_reset();
+      g_state      = APP_ST_DISABLED;
       app_output_disabled();
       uart_printf("[A02] STOP by user -> DISABLED (STBY=0, PWM=0, coast)\r\n");
+      break;
+
+    case 'v':
+      g_speed_entry = 1u;
+      g_speed_accum = 0u;
+      uart_printf("[A02] cl: type the speed in mm/s then Enter (example: v200)\r\n");
+      break;
+
+    case 'u':
+      g_cl          = 0u;
+      g_speed_mm_s  = 0;
+      g_speed_entry = 0u;
+      app_cl_reset();
+      uart_printf("[A02] cl: OFF -> open loop, duty=%u%%\r\n", (unsigned)g_duty);
       break;
 
     case 'p':
@@ -1430,6 +1644,8 @@ void app_single_wheel_run(void)
  *  p / ?       print status / help
  *  i           print the four encoder counters (counts since the last 'y')
  *  y           zero the four encoder counters
+ *  v<mm/s>     closed-loop speed target (digits then Enter, e.g. "v200"); v0 stops
+ *  u           back to open loop (duty commands)
  *  o           toggle the 500 ms periodic encoder counter print
  *  w           toggle the raw pin scan of GPIOA..GPIOG: every pin is sampled every 20 ms
  *              and a 500 ms line lists the pins whose level changed, with a per-pin
