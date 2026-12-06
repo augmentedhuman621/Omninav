@@ -1,6 +1,12 @@
 OmniNav bridge-simulation kit (Gazebo Classic 11 + ROS2 Humble, Ubuntu 22.04 VM)
 ==============================================================================
 
+Two modes, same bridge node:
+  * simulation (default, Steps 1-4 below): fake_stm32.py on a pty, Gazebo renders
+    the world, the bridge owns /odom;
+  * real board ("Real board mode" near the end): the A-02 STM32 board on
+    /dev/ttySTM32, no fake STM32, no Gazebo needed.
+
 What it does
 ------------
 Moves the /cmd_vel -> /odom chain out of the Gazebo plug-in and into the real
@@ -31,6 +37,8 @@ pyserial_vendor/      pyserial 3.5 (BSD-3-Clause, pure Python), used only if the
                       has no pyserial and its apt mirror refuses the package
 setup_bridge_env.sh   copies the items above into ~/omninav_ws and colcon-builds the package
 run_bridge_sim.sh     starts fake_stm32.py on a pty, then starts stm32_bridge on that pty
+run_bridge_real.sh    real board: starts stm32_bridge on /dev/ttySTM32 (no fake STM32)
+setup_stm32_link.sh   one-off: udev rule that exposes the board's CH340 as /dev/ttySTM32
 check_odom.sh         graph probe (environment + nodes + topics + /odom count)
 check_odom.py         the rclpy part of check_odom.sh (also usable on its own)
 check_model.sh        deployment probe: mesh bytes/md5, URDF marker counts, installed
@@ -85,6 +93,68 @@ Steps
    Expected: after the 3 s move, odom position.x is about 0.6 m (open loop; the
    bridge integrates encoder counts reported by the fake STM32).
 
+Real board mode (A-02 STM32 instead of fake_stm32.py)
+-----------------------------------------------------
+Use this when the actual robot has to be driven from ROS 2: the bridge talks to
+the A-02 firmware over the board's CH340 USB-serial. No Gazebo, no fake STM32.
+
+The A-02 firmware (v0.29+) prints "V,vx,vy,w" frames straight on USART1 from the
+production parser, answers "reset" with "A,reset", and streams 50 Hz "E,..."
+frames (4 wheel speeds in mm/s + 4 cumulative distances in mm). A "V" frame
+auto-arms the firmware, so the bridge does not need a manual 'g'/'enable'.
+
+0. On the Windows host: close whatever holds COM6 (serial_console.py,
+   a02_wheel_raw_check.py, ...). Only one side may own the port.
+   In VMware: VM > Removable Devices > "USB-SERIAL CH340" > Connect
+   (it asks to disconnect it from the host first). The lidar is a different
+   CH340 (1a86:7522); the STM32 board is 1a86:7523.
+
+1. In the VM, create the stable device name (once per VM):
+
+     ls -l /dev/ttyUSB*                  # the board should be listed
+     sudo bash /media/sf_vmshare/omninav_bridge_sim/setup_stm32_link.sh
+     ls -l /dev/ttySTM32                 # -> symlink to ttyUSBx
+
+   It installs /etc/udev/rules.d/99-omninav-stm32.rules for 1a86:7523 only, and
+   warns if your user is missing from the "dialout" group (then run
+   "sudo usermod -aG dialout $USER" and log out/in).
+
+2. Start the bridge (terminal A, one-off setup_bridge_env.sh from Step 1 is
+   still required because the bridge package and the C core live in the ws):
+
+     bash /media/sf_vmshare/omninav_bridge_sim/run_bridge_real.sh
+
+   Expected: "-- real STM32 on /dev/ttySTM32 @ 115200 8N1", then
+   "Serial bridge ready: /dev/ttySTM32 @ 115200 8N1, L=300 mm, ...",
+   then "Sent reset (1/3)(2/3)(3/3)" and the firmware answers A,reset.
+
+3. Verify (terminal B):
+
+     bash /media/sf_vmshare/omninav_bridge_sim/check_odom.sh
+     ros2 topic hz /odom                          # ~50 Hz
+     ros2 run tf2_ros tf2_echo odom base_link
+     ros2 topic pub --rate 10 /cmd_vel geometry_msgs/msg/Twist "{linear: {x: 0.2}}"
+
+   Position x must grow; twist.twist.linear.x should read ~0.2 while publishing.
+   The bridge republishes V,0,0,0 300 ms after the last /cmd_vel, so the robot
+   stops by itself. Without the 12 V battery the wheels will not turn and odom
+   stays near zero, but the link, the reset ACKs and the 50 Hz E frames are
+   still fully verifiable.
+
+SAFETY / caveats specific to the real board:
+  * Keep the robot lifted for the first /cmd_vel test: the firmware auto-arms on
+    the first V frame and the wheels will spin at the commanded speed.
+  * While the bridge owns the port, the firmware's text CLI is locked for 2 s
+    after every protocol frame, so the A-02 console cannot be used at the same
+    time; the few "reset" characters the bridge sends still leak into the CLI
+    parser and may print harmless A02 text lines.
+  * The A-02 board emits no "B,..." battery frames, so /battery_state stays
+    silent (no error); "A,..." frames go to /diagnostics at 1 Hz.
+  * Only one /odom owner: do not run run_bridge_sim.sh or Gazebo's
+    gazebo_odom at the same time as run_bridge_real.sh.
+  * Geometry comes from the C core defaults (half wheelbase 100 mm, half track
+    105 mm); override with -p half_wheelbase_mm:=... if the chassis changes.
+
 Troubleshooting
 ---------------
 * apt says "403 Forbidden" for python3-serial, or "pyserial still missing" ->
@@ -130,3 +200,20 @@ Troubleshooting
   (Gazebo software rendering). Ignore, or reduce Gazebo load.
 * Bridge reports serial timeouts -> make sure no other program opened the pty;
     restart run_bridge_sim.sh (the pty path changes every run).
+
+Real-board mode specific:
+* run_bridge_real.sh says "/dev/ttySTM32 does not exist" -> the CH340 is not
+    attached to the VM (VM > Removable Devices > USB-SERIAL CH340 > Connect) or
+    the udev rule was never installed: sudo bash setup_stm32_link.sh.
+* "Permission denied: '/dev/ttySTM32'" -> add yourself to dialout:
+    sudo usermod -aG dialout $USER, then log out and back in ("newgrp dialout"
+    only patches the current shell).
+* "Serial bridge ready" but no E frames / no /odom -> the board is not running
+    the A-02 v0.29+ firmware, the baud is wrong, or the port is still owned by
+    Windows (close the bench tools first; COM6 must be released before the USB
+    device can be attached to the VM). Check with:
+      bash /media/sf_vmshare/omninav_bridge_sim/check_odom.sh
+* Wheels do not move although /odom works -> the 12 V battery is off (the STM32
+    is USB-powered, the motors are not) or the outputs were never armed; a V
+    frame should auto-arm, verify with the bench tool once the VM releases the
+    port.
