@@ -54,7 +54,7 @@
 #define OMNINAV_APP_DUTY_MAX 50u        /* output limit: 50% by default (macro adjustable, A-02 starts conservative) */
 #endif
 
-#define APP_VERSION          "v0.16"  /* v0.16: LS_F moved to PA6/PA7, RS_R to PD12/PD13 */
+#define APP_VERSION          "v0.17"  /* v0.17: per-wheel encoder sign so forward always counts up */
 #define APP_DUTY_STEP        5u         /* key duty step 5% */
 #define APP_CTRL_PERIOD_MS   20u        /* 20 ms scheduling skeleton */
 #define APP_STATUS_MS        500u       /* periodic status print */
@@ -163,6 +163,13 @@ static uint16_t    g_enc_last[4];         /* last raw 16-bit CNT sample */
 static int32_t     g_enc_count[4];        /* signed counts accumulated since the last 'y' */
 static uint8_t     g_enc_print;           /* 1 = print all four counters every APP_ENC_PRINT_MS */
 static uint32_t    g_enc_poll_tick;       /* last 20 ms encoder poll */
+
+/* Per-wheel encoder sign. LS_F and RS_R sit on mirror-mounted motors, so a
+ * forward command makes their A/B phase lead the other way and the counter runs
+ * NEGATIVE (measured on the bench 2026-12-06: ALL-4 FWD gave -2121/+2316/+2407/-2398).
+ * Multiplying by this table makes every forward motion increase all four counts,
+ * which is what the odometry and the PIDs assume. */
+static const int8_t k_enc_sign[4] = { -1, 1, 1, -1 };
 static uint32_t    g_enc_print_tick;      /* last periodic counter print */
 #define APP_SCAN_PORTS   7u             /* GPIOA..GPIOG are scanned by 'w' */
 static uint8_t     g_enc_scan;            /* 1 = raw pin scan of GPIOA/B/C is on */
@@ -732,7 +739,7 @@ static void app_encoder_poll(uint32_t now)
     /* unsigned 16-bit subtraction then a signed cast: correct across the wrap */
     delta          = (int16_t)(uint16_t)(raw - g_enc_last[i]);
     g_enc_last[i]  = raw;
-    g_enc_count[i] = g_enc_count[i] + (int32_t)delta;
+    g_enc_count[i] = g_enc_count[i] + (int32_t)k_enc_sign[i] * (int32_t)delta;
   }
 }
 
