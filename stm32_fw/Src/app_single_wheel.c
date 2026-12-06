@@ -46,6 +46,12 @@
 
 #include <stdint.h>
 
+/* firmware_core is compiled into this application (MDK-ARM group "firmware_core"),
+ * so the MCU runs exactly the kinematics and odometry code the Raspberry Pi will
+ * run through libomninav_core.so: one implementation, two builds. */
+#include "mecanum.h"   /* forward kinematics: four wheel speeds -> body twist */
+#include "odom.h"      /* arc integration: per-wheel distance -> pose */
+
 /* Private defines -----------------------------------------------------------*/
 #ifndef OMNINAV_CMD_TIMEOUT_MS
 #define OMNINAV_CMD_TIMEOUT_MS 200u     /* task-5 interim default 200; A-05 may tune 150-250 after measuring */
@@ -54,7 +60,7 @@
 #define OMNINAV_APP_DUTY_MAX 50u        /* output limit: 50% by default (macro adjustable, A-02 starts conservative) */
 #endif
 
-#define APP_VERSION          "v0.23"  /* v0.23: measured plant feed-forward + symmetric I */
+#define APP_VERSION          "v0.25"  /* v0.25: mode labels fixed, odometry from firmware_core (z / q) */
 #define APP_DUTY_STEP        5u         /* key duty step 5% */
 #define APP_CTRL_PERIOD_MS   20u        /* 20 ms scheduling skeleton */
 #define APP_STATUS_MS        500u       /* periodic status print */
@@ -72,6 +78,16 @@
 #define APP_ENC_POLL_MS      20u        /* 20 ms poll, same cadence as the speed loop of plan A-3 */
 #define APP_ENC_PRINT_MS     500u       /* periodic counter print */
 #define APP_ENC_IC_FILTER    4u         /* input filter (N=4 samples at f_DTS/2): suppresses brush noise */
+
+/* Odometry (A-02 v0.24). The pose is computed by firmware_core, the same code the
+ * Pi links as a shared library, so bench numbers and the eventual /odom agree.
+ * 2640 counts per wheel revolution is the encoder-line constant; 10505 counts/m
+ * was measured on the floor, and the two agree to 0.2% (2640 / (pi * 80.37 mm)).
+ * The two geometry numbers are CAD values and must be replaced after a tape-measure
+ * calibration of the real chassis. */
+#define APP_ODOM_COUNTS_PER_M  10505L   /* measured: one metre -> 10505 counts */
+#define APP_ODOM_HALF_BASE_MM  100L     /* half the front/rear axle spacing (CAD 200 mm) */
+#define APP_ODOM_HALF_TRACK_MM 105L     /* half the left/right wheel spacing (CAD 210 mm) */
 
 /* Direction pins and PWM pins (06 section 5.1.1 TFT_LCD silkscreen table; always trust the silkscreen, never count holes) */
 #define APP_DIR_PINS_E      ((uint16_t)(GPIO_PIN_7 | GPIO_PIN_8 | GPIO_PIN_10 | GPIO_PIN_12))
@@ -172,6 +188,16 @@ static uint32_t    g_enc_poll_tick;       /* last 20 ms encoder poll */
 static const int8_t k_enc_sign[4] = { -1, 1, 1, -1 };
 static uint32_t    g_enc_print_tick;      /* last periodic counter print */
 
+/* ---- odometry state (A-02 v0.24) ---- */
+static mecanum_geom_t  g_odom_geom;        /* half spacings + polarity, set in app_init() */
+static odom_pose_t     g_odom_pose;        /* x_mm, y_mm, theta_mrad (wrapped to +-3142) */
+static odom_total_t    g_odom_total;       /* unwrapped accumulators, for debugging */
+static int32_t         g_odom_cnt[4];      /* cumulative counts per wheel since the last 'z' */
+static int32_t         g_odom_mm[4];       /* cumulative distance per wheel, mm (odom_update input) */
+static int32_t         g_odom_mm_prev[4];  /* the same array as of the previous poll */
+static mecanum_twist_t g_odom_step;        /* last 20 ms body-frame step (mm, mrad) */
+static uint8_t         g_odom_ready;       /* 1 once app_odom_init() has run */
+
 /* ---- closed-loop speed control (A-02 v0.20), implementation further down ---- */
 #define APP_CL_Q8                 256   /* fixed point: 1.0 == 256 */
 #define APP_CL_KP_Q8              128   /* 0.5  duty-% per count of error */
@@ -209,6 +235,10 @@ static void app_encoder_init(void);
 static void app_encoder_poll(uint32_t now);
 static void app_encoder_print(void);
 static void app_encoder_zero(void);
+static void app_odom_init(void);
+static void app_odom_zero(void);
+static void app_odom_print(void);
+static int32_t app_odom_counts_to_mm(int32_t counts);
 static void app_cl_reset(void);
 static void app_cl_step(void);
 static void app_cl_apply(void);
@@ -352,6 +382,7 @@ static void app_print_help(void)
   uart_printf("[A02]   f / r = straight: car nose-first / tail-first (mounting already\r\n");
   uart_printf("[A02]           calibrated in code)   l / c = spin in place left / right\r\n");
   uart_printf("[A02]   j / n = slide sideways left / right (measured wheel-mix tables)\r\n");
+  uart_printf("[A02]   z = zero odometry (pose + counters)   q = print odometry x/y/theta\r\n");
   uart_printf("[A02]   5..8 = emergency invert of wheel 1..4 (only if that one wheel is\r\n");
   uart_printf("[A02]          wired backwards; normal straight/spin driving needs none)\r\n");
   uart_printf("[A02]   d = toggle calibration RAW/ON ('RAW' = 'f' is really IN1 high,\r\n");
@@ -453,19 +484,23 @@ static void app_dir_all_off(void)
 /*
  * What this wheel should physically do: +1 = roll the car forward, -1 = roll it backward.
  *
- * Direction mix, MEASURED on the real chassis 2026-12-05 (ground, 10-15% duty, one
- * pattern at a time, order [LS_F, RS_F, LS_R, RS_R]):
- *   { +1, +1, +1, +1 } -> the car drives forward           (straight)
- *   { +1, -1, +1, -1 } -> the car SLIDES to its right      (the left/right pair pattern)
- *   { +1, -1, -1, +1 } -> the car TURNS clockwise in place (the diagonal pattern)
- * These wheels therefore put yaw on the diagonal rows and translation on the
- * left/right rows: the usual mecanum X-configuration is transposed. The tables below
- * are the measured truth, not the textbook matrix - re-measure before changing them.
+ * The chassis is a plain mecanum X-configuration. With the wheels ordered
+ * [LS_F, RS_F, LS_R, RS_R] the authoritative mix is the one in firmware_core
+ * (mecanum.c, S_VY / S_OMG), and the odometry bench test of v0.24 confirmed it on the
+ * real chassis (order [LS_F, RS_F, LS_R, RS_R]):
+ *   { +1, +1, +1, +1 } -> drive straight
+ *   { -1, +1, +1, -1 } -> slide toward the car's LEFT  (+y), no yaw
+ *   { -1, +1, -1, +1 } -> turn counter-clockwise in place, no translation
+ * plus their negations for the opposite directions.
+ *
+ * HISTORY: up to v0.24 the two pairs above were swapped here, so 'l'/'c' really slid the
+ * car sideways while 'j'/'n' really rotated it; the v0.24 odometry test exposed it. The
+ * mix itself was never wrong, only the names. Re-measure before changing the tables.
  */
-static const int8_t k_effect_spin_ccw[4]     = { -1, 1, 1, -1 };
-static const int8_t k_effect_spin_cw[4]      = { 1, -1, -1, 1 };
-static const int8_t k_effect_strafe_left[4]  = { -1, 1, -1, 1 };
-static const int8_t k_effect_strafe_right[4] = { 1, -1, 1, -1 };
+static const int8_t k_effect_spin_ccw[4]     = { -1, 1, -1, 1 };
+static const int8_t k_effect_spin_cw[4]      = { 1, -1, 1, -1 };
+static const int8_t k_effect_strafe_left[4]  = { -1, 1, 1, -1 };
+static const int8_t k_effect_strafe_right[4] = { 1, -1, -1, 1 };
 
 static int8_t app_wheel_effect(uint8_t i)
 {
@@ -797,6 +832,7 @@ static void app_init(void)
 
   /* Encoders last: they only read pins, so they cannot disturb the motor config */
   app_encoder_init();
+  app_odom_init();
 }
 
 /* ==========================================================================
@@ -902,7 +938,78 @@ static void app_encoder_poll(uint32_t now)
     g_enc_last[i]  = raw;
     g_enc_delta[i] = (int32_t)k_enc_sign[i] * (int32_t)delta;   /* this 20 ms window */
     g_enc_count[i] = g_enc_count[i] + g_enc_delta[i];
+    g_odom_cnt[i]  = g_odom_cnt[i] + g_enc_delta[i];            /* odometry accumulator */
+    g_odom_mm[i]   = app_odom_counts_to_mm(g_odom_cnt[i]);      /* cumulative, not a delta */
   }
+
+  if (g_odom_ready != 0u)
+  {
+    /* firmware_core takes cumulative distances, so hand it this poll and the previous one */
+    (void)odom_update(&g_odom_pose, &g_odom_total, &g_odom_geom,
+                      g_odom_mm, g_odom_mm_prev, &g_odom_step);
+    for (i = 0u; i < 4u; i++)
+    {
+      g_odom_mm_prev[i] = g_odom_mm[i];
+    }
+  }
+}
+
+/* counts -> millimetres with symmetric rounding; int64 keeps long runs exact */
+static int32_t app_odom_counts_to_mm(int32_t counts)
+{
+  return (int32_t)(((int64_t)counts * 1000 + (APP_ODOM_COUNTS_PER_M / 2)) / APP_ODOM_COUNTS_PER_M);
+}
+
+static void app_odom_init(void)
+{
+  uint8_t i;
+
+  g_odom_geom.half_wheelbase_mm = APP_ODOM_HALF_BASE_MM;
+  g_odom_geom.half_track_mm     = APP_ODOM_HALF_TRACK_MM;
+  g_odom_geom.vy_polarity       = 1;
+  g_odom_geom.omega_polarity    = 1;
+  for (i = 0u; i < 4u; i++)
+  {
+    g_odom_cnt[i]     = 0;
+    g_odom_mm[i]      = 0;
+    g_odom_mm_prev[i] = 0;
+  }
+  odom_reset(&g_odom_pose, &g_odom_total);
+  g_odom_step  = mecanum_zero_twist();
+  g_odom_ready = 1u;
+}
+
+static void app_odom_zero(void)
+{
+  uint8_t i;
+
+  for (i = 0u; i < 4u; i++)
+  {
+    g_odom_cnt[i]     = 0;
+    g_odom_mm[i]      = 0;
+    g_odom_mm_prev[i] = 0;
+  }
+  odom_reset(&g_odom_pose, &g_odom_total);
+  g_odom_step = mecanum_zero_twist();
+}
+
+/* Prints the pose and the last body-frame step. theta is wrapped to +-3142 mrad, so it
+ * can be used as yaw directly; the step is per 20 ms poll, not a rate. */
+static void app_odom_print(void)
+{
+  long deg10   = ((long)g_odom_pose.theta_mrad * 1800L) / 3142L;   /* tenths of a degree */
+  long deg_abs = (deg10 < 0L) ? -deg10 : deg10;
+
+  uart_printf("[A02] odom x=%ld y=%ld mm  th=%ld mrad (%s%ld.%ld deg)  step vx=%ld vy=%ld om=%ld\r\n",
+              (long)g_odom_pose.x_mm,
+              (long)g_odom_pose.y_mm,
+              (long)g_odom_pose.theta_mrad,
+              (deg10 < 0L) ? "-" : "",
+              deg_abs / 10L,
+              deg_abs % 10L,
+              (long)g_odom_step.vx_mm_s,
+              (long)g_odom_step.vy_mm_s,
+              (long)g_odom_step.omega_mrad_s);
 }
 
 static void app_encoder_print(void)
@@ -1526,6 +1633,16 @@ static void app_handle_cmd(char c)
 
     case 'i':
       app_encoder_print();
+      break;
+
+    case 'z':
+      app_encoder_zero();
+      app_odom_zero();
+      uart_printf("[A02] odom zeroed: pose x/y/theta and all four counters\r\n");
+      break;
+
+    case 'q':
+      app_odom_print();
       break;
 
     case 'y':
