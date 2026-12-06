@@ -51,6 +51,7 @@
  * run through libomninav_core.so: one implementation, two builds. */
 #include "mecanum.h"   /* forward kinematics: four wheel speeds -> body twist */
 #include "odom.h"      /* arc integration: per-wheel distance -> pose */
+#include "protocol.h"  /* frozen line protocol: V frames in, E frames out */
 
 /* Private defines -----------------------------------------------------------*/
 #ifndef OMNINAV_CMD_TIMEOUT_MS
@@ -60,7 +61,8 @@
 #define OMNINAV_APP_DUTY_MAX 50u        /* output limit: 50% by default (macro adjustable, A-02 starts conservative) */
 #endif
 
-#define APP_VERSION          "v0.25"  /* v0.25: mode labels fixed, odometry from firmware_core (z / q) */
+#define APP_VERSION          "v0.28"  /* v0.28: protocol owns the link, CLI locked out */
+#define APP_PROTO_WHEEL_MAX_MM_S 320L   /* clamp of one wheel target from a V frame (50% duty ~300 mm/s) */
 #define APP_DUTY_STEP        5u         /* key duty step 5% */
 #define APP_CTRL_PERIOD_MS   20u        /* 20 ms scheduling skeleton */
 #define APP_STATUS_MS        500u       /* periodic status print */
@@ -212,11 +214,38 @@ static uint8_t         g_odom_ready;       /* 1 once app_odom_init() has run */
 #define APP_CL_TARGET_Q8_PER_MM_S 54    /* (10505/50)*256 = 53.8 counts/20 ms per mm/s */
 static int32_t     g_enc_delta[4];        /* signed counts of the last 20 ms window */
 static int32_t     g_cl_integ[4];         /* PI integral, in Q8 counts*20 ms */
+static int8_t      g_cl_sign[4];          /* per-wheel direction the PI loop drives (protocol mode uses the target sign) */
 static int32_t     g_cl_duty[4];          /* PI output in duty-% (signed) */
 static uint8_t     g_cl;                  /* 1 = the PI loop owns the output */
 static int32_t     g_speed_mm_s;          /* closed-loop speed target, mm/s */
 static uint8_t     g_speed_entry;         /* 1 = collecting the digits after 'v' */
 static uint16_t    g_speed_accum;         /* digits collected so far */
+
+/* Frozen line protocol (v0.26): the parser runs on every received byte; V frames own
+ * the output, E frames are the 50 Hz telemetry the ROS2 bridge consumes. */
+static proto_parser_t   g_proto;
+static proto_msg_t      g_proto_msg;
+static uint8_t          g_proto_drive;      /* 1 = V frames own the wheel targets */
+static uint8_t          g_proto_telem;      /* 1 = send E frames at 50 Hz */
+static uint8_t          g_skip_cli;         /* 1 = this line is a protocol frame, keep it away from the CLI */
+static uint8_t          g_proto_seen;       /* 1 = at least one protocol frame has arrived */
+
+/* While the bridge talks to us a loose byte (line noise, a truncated frame) must not
+ * reach the CLI: 'd' would toggle RAW mode and invert the two mirrored wheels. */
+#define APP_PROTO_CLI_LOCKOUT_MS 2000u
+static uint32_t         g_proto_last_v;     /* tick of the last V frame (diagnostics) */
+static mecanum_geom_t   g_proto_geom;
+static mecanum_wheels_t g_proto_wheels;
+static mecanum_twist_t  g_proto_twist;
+static int32_t          g_vel_mm_s[4];      /* signed per-wheel target from the last V frame */
+
+/* Interrupt-fed receive ring (v0.27): the E-frame print blocks for a few ms and the
+ * single-byte USART register cannot wait that long at 50 Hz telemetry. */
+#define APP_RX_RING 256u
+static volatile uint8_t  g_rx_buf[APP_RX_RING];
+static volatile uint16_t g_rx_head;        /* written by the ISR */
+static volatile uint16_t g_rx_tail;        /* written by the main loop */
+static volatile uint32_t g_rx_errors;      /* overrun/error count, diagnostics only */
 #define APP_SCAN_PORTS   7u             /* GPIOA..GPIOG are scanned by 'w' */
 static uint8_t     g_enc_scan;            /* 1 = raw pin scan of GPIOA/B/C is on */
 static uint16_t    g_scan_prev[APP_SCAN_PORTS];      /* last sampled IDR per port */
@@ -242,6 +271,12 @@ static int32_t app_odom_counts_to_mm(int32_t counts);
 static void app_cl_reset(void);
 static void app_cl_step(void);
 static void app_cl_apply(void);
+static void app_uart_rx_init(void);
+static void app_proto_init(void);
+static uint8_t app_proto_feed(uint8_t byte, uint32_t now);
+static uint8_t app_proto_cli_locked(uint32_t now);
+static void app_proto_handle(const proto_msg_t *msg, uint32_t now);
+static void app_proto_send_telem(void);
 static GPIO_TypeDef *app_scan_port(uint8_t i);
 static char app_scan_port_letter(uint8_t i);
 static void app_enc_scan_reset(uint32_t now);
@@ -544,7 +579,9 @@ static void app_drive_wheel_dir(uint8_t i, int8_t dir)
       in1 = (uint8_t)(1u - in1);
     }
   }
-  if (g_inv[i] != 0u)
+  /* While the protocol drives, the debug inversions ('d' RAW mode, '5'..'8') are
+   * ignored: the bridge kinematics trust the calibrated wheel directions. */
+  if ((g_proto_drive == 0u) && (g_inv[i] != 0u))
   {
     in1 = (uint8_t)(1u - in1);
   }
@@ -650,34 +687,58 @@ static void app_cl_reset(void)
   {
     g_cl_integ[i]  = 0;
     g_cl_duty[i]   = 0;
+    g_cl_sign[i]   = 0;
     g_enc_delta[i] = 0;
   }
 }
 
 static void app_cl_step(void)
 {
-  int32_t target_q8;
   int32_t out_max_q8;
   int32_t integ_max;
-  int32_t ff_q8;
   uint8_t i;
 
-  target_q8  = (int32_t)g_speed_mm_s * APP_CL_TARGET_Q8_PER_MM_S;
   out_max_q8 = (int32_t)OMNINAV_APP_DUTY_MAX * APP_CL_Q8;
   integ_max  = (out_max_q8 * APP_CL_Q8) / APP_CL_KI_Q8;
-  ff_q8      = (g_speed_mm_s > 0) ? ((int32_t)g_speed_mm_s * APP_CL_FF_Q8_PER_MM_S + APP_CL_FF_Q8_BIAS) : 0;
 
   for (i = 0u; i < 4u; i++)
   {
+    int32_t amp_mm_s;
+    int8_t  sign;
+    int32_t target_q8;
+    int32_t ff_q8;
     int32_t err;
     int32_t integ;
     int32_t out_q8;
     int32_t meas_q8;
 
-    /* Work on the MAGNITUDE the chassis mode asked for: a reverse or a spin mode
-     * makes some wheels turn against their "forward" sense, so fold the chassis
-     * effect into the measurement instead of letting the error change sign. */
-    meas_q8 = (int32_t)app_wheel_effect(i) * g_enc_delta[i] * APP_CL_Q8;
+    /* Protocol mode: every wheel has its own signed target and the sign is the
+     * direction to drive. CLI mode keeps the old behaviour: one magnitude for the
+     * whole target set and the chassis mode supplies each wheel's sign. */
+    if (g_proto_drive != 0u)
+    {
+      sign     = (g_vel_mm_s[i] < 0) ? (int8_t)-1 : (int8_t)1;
+      amp_mm_s = (g_vel_mm_s[i] < 0) ? -g_vel_mm_s[i] : g_vel_mm_s[i];
+      if (amp_mm_s == 0)
+      {
+        g_cl_duty[i]  = 0;
+        g_cl_integ[i] = 0;
+        g_cl_sign[i]  = 0;
+        continue;
+      }
+    }
+    else
+    {
+      amp_mm_s = g_speed_mm_s;
+      sign     = app_wheel_effect(i);
+    }
+
+    target_q8 = amp_mm_s * APP_CL_TARGET_Q8_PER_MM_S;
+    ff_q8     = (amp_mm_s > 0) ? ((amp_mm_s * APP_CL_FF_Q8_PER_MM_S) + APP_CL_FF_Q8_BIAS) : 0;
+
+    /* Work on the MAGNITUDE: fold the direction into the measurement instead of
+     * letting the error change sign when the wheel turns the other way. */
+    meas_q8 = (int32_t)sign * g_enc_delta[i] * APP_CL_Q8;
 
     err    = target_q8 - meas_q8;
     integ  = g_cl_integ[i] + err;
@@ -703,6 +764,7 @@ static void app_cl_step(void)
       out_q8 = 0;
     }
     g_cl_duty[i] = out_q8 / APP_CL_Q8;
+    g_cl_sign[i] = sign;
   }
 }
 
@@ -723,17 +785,20 @@ static void app_cl_apply(void)
   {
     int32_t duty = g_cl_duty[i];
 
-    if ((g_pair != 0u) && (i != pair_idx) && (i != (uint8_t)(pair_idx + 2u)))
+    if (g_proto_drive == 0u)
     {
-      continue;
-    }
-    if ((g_pair == 0u) && (g_all == 0u) && (i != g_wheel))
-    {
-      continue;
+      if ((g_pair != 0u) && (i != pair_idx) && (i != (uint8_t)(pair_idx + 2u)))
+      {
+        continue;
+      }
+      if ((g_pair == 0u) && (g_all == 0u) && (i != g_wheel))
+      {
+        continue;
+      }
     }
 
     HAL_GPIO_WritePin(GPIOE, APP_STBY_PIN, GPIO_PIN_SET);
-    app_drive_wheel_dir(i, app_wheel_effect(i));   /* direction = chassis mode */
+    app_drive_wheel_dir(i, g_cl_sign[i]);   /* direction decided by the PI step */
     __HAL_TIM_SET_COMPARE(&htim1_app, k_wheel[i].ch,
                           ((uint32_t)duty * (APP_PWM_ARR + 1u)) / 100u);
   }
@@ -830,9 +895,13 @@ static void app_init(void)
   /* Explicitly return to the safe state: STBY=0 / PWM=0 / IN=0 */
   app_output_disabled();
 
+  /* Interrupt-driven receive: the protocol needs it, the CLI does not care */
+  app_uart_rx_init();
+
   /* Encoders last: they only read pins, so they cannot disturb the motor config */
   app_encoder_init();
   app_odom_init();
+  app_proto_init();
 }
 
 /* ==========================================================================
@@ -952,6 +1021,8 @@ static void app_encoder_poll(uint32_t now)
       g_odom_mm_prev[i] = g_odom_mm[i];
     }
   }
+
+  app_proto_send_telem();   /* 50 Hz uplink, same 20 ms cadence as the encoder poll */
 }
 
 /* counts -> millimetres with symmetric rounding; int64 keeps long runs exact */
@@ -1246,29 +1317,237 @@ static void app_enc_scan_summary(void)
 }
 
 /* ==========================================================================
+ *  Frozen line protocol (A-02 v0.26)
+ *
+ *  Downlink frames (contract section 3, parsed by firmware_core/protocol.c):
+ *    V,<vx>,<vy>,<w>\n   chassis velocity: mm/s, mm/s, mrad/s
+ *    S\n                 soft stop
+ *    reset\n             re-zero the odometry (same as the CLI 'z')
+ *  Every received byte goes through the parser. A V frame is fed to
+ *  mecanum_inverse() and becomes the four signed wheel targets of the PI loop;
+ *  the frame also refreshes the 200 ms command watchdog, so the bridge's 50 Hz
+ *  stream is the heartbeat in protocol mode.
+ *
+ *  Uplink: E,<v1>,<v2>,<v3>,<v4>,<d1>,<d2>,<d3>,<d4>\n at 50 Hz - per-wheel speed
+ *  in mm/s and cumulative distance in mm, in wheel order LS_F, RS_F, LS_R, RS_R
+ *  (= FL, FR, RL, RR). That is exactly what stm32_bridge/protocol.py parses; the
+ *  bridge runs odom_update() itself, so the board only reports wheel travel here.
+ * ========================================================================== */
+
+static void app_proto_init(void)
+{
+  uint8_t i;
+
+  proto_init(&g_proto);
+  proto_msg_init(&g_proto_msg);
+  g_proto_drive  = 0u;
+  g_proto_telem  = 0u;
+  g_skip_cli     = 0u;
+  g_proto_seen   = 0u;
+  g_proto_last_v = HAL_GetTick();
+  g_proto_geom.half_wheelbase_mm = APP_ODOM_HALF_BASE_MM;
+  g_proto_geom.half_track_mm     = APP_ODOM_HALF_TRACK_MM;
+  g_proto_geom.vy_polarity       = 1;
+  g_proto_geom.omega_polarity    = 1;
+  g_proto_twist = mecanum_zero_twist();
+  for (i = 0u; i < 4u; i++)
+  {
+    g_proto_wheels.wheel_mm_s[i] = 0;
+    g_vel_mm_s[i]                = 0;
+  }
+}
+
+/* One V frame -> four signed wheel targets. Zero velocity is legal: it keeps the
+ * mode armed but commands 0 mm/s, which brakes the wheels (STBY=1, PWM=0). */
+static void app_proto_velocity(int32_t vx, int32_t vy, int32_t w, uint32_t now)
+{
+  int32_t peak = 0;
+  uint8_t i;
+
+  g_proto_twist.vx_mm_s      = vx;
+  g_proto_twist.vy_mm_s      = vy;
+  g_proto_twist.omega_mrad_s = w;
+  mecanum_inverse(&g_proto_geom, &g_proto_twist, &g_proto_wheels);
+
+  for (i = 0u; i < 4u; i++)
+  {
+    g_vel_mm_s[i] = g_proto_wheels.wheel_mm_s[i];
+    if (g_vel_mm_s[i] > peak)
+    {
+      peak = g_vel_mm_s[i];
+    }
+    if (-g_vel_mm_s[i] > peak)
+    {
+      peak = -g_vel_mm_s[i];
+    }
+  }
+
+  /* Keep the demanded wheel speed inside what 50% duty can actually deliver */
+  if (peak > APP_PROTO_WHEEL_MAX_MM_S)
+  {
+    for (i = 0u; i < 4u; i++)
+    {
+      g_vel_mm_s[i] = (g_vel_mm_s[i] * APP_PROTO_WHEEL_MAX_MM_S) / peak;
+    }
+  }
+
+  if (g_state == APP_ST_DISABLED)
+  {
+    app_cl_reset();
+    g_state = APP_ST_ARMED;
+  }
+
+  g_proto_drive   = 1u;
+  g_proto_telem   = 1u;
+  g_cl            = 1u;
+  g_speed_mm_s    = 0;
+  g_speed_entry   = 0u;
+  g_last_cmd      = 'V';
+  g_last_cmd_tick = now;
+  g_proto_last_v  = now;
+}
+
+static void app_proto_stop(void)
+{
+  uint8_t i;
+
+  g_proto_drive = 0u;
+  g_cl          = 0u;
+  g_duty        = 0u;
+  g_speed_mm_s  = 0;
+  for (i = 0u; i < 4u; i++)
+  {
+    g_vel_mm_s[i] = 0;
+  }
+  app_cl_reset();
+  g_state = APP_ST_DISABLED;
+  app_output_disabled();
+}
+
+/* 1 while the protocol owns the link: every CLI byte would be line noise. */
+static uint8_t app_proto_cli_locked(uint32_t now)
+{
+  if (g_proto_seen == 0u)
+  {
+    return 0u;
+  }
+  return ((uint32_t)(now - g_proto_last_v) < APP_PROTO_CLI_LOCKOUT_MS) ? 1u : 0u;
+}
+
+static void app_proto_handle(const proto_msg_t *msg, uint32_t now)
+{
+  g_proto_seen = 1u;
+  switch (msg->cmd)
+  {
+    case PROTO_CMD_V:
+      if ((msg->argc == 3u) && (msg->error == PROTO_ERR_NONE))
+      {
+        app_proto_velocity(msg->arg[0], msg->arg[1], msg->arg[2], now);
+      }
+      else
+      {
+        uart_printf("A,bad V frame: argc=%u err=0x%04X\r\n",
+                    (unsigned)msg->argc, (unsigned)msg->error);
+      }
+      break;
+
+    case PROTO_CMD_S:
+      app_proto_stop();
+      uart_printf("A,stopped\r\n");
+      break;
+
+    case PROTO_CMD_RESET:
+      app_encoder_zero();
+      app_odom_zero();
+      uart_printf("A,reset\r\n");
+      break;
+
+    default:
+      break;   /* M / P / unknown: not used by this app, ignore silently */
+  }
+}
+
+static uint8_t app_proto_feed(uint8_t byte, uint32_t now)
+{
+  if (proto_feed(&g_proto, byte, &g_proto_msg) != 0)
+  {
+    app_proto_handle(&g_proto_msg, now);
+    return 1u;
+  }
+  return 0u;
+}
+
+/* 50 Hz telemetry: wheel speed mm/s then cumulative wheel distance mm.
+ * counts per 20 ms -> mm/s is  delta * 50 * (1000 / 10505)  =  delta * 50000 / 10505. */
+static void app_proto_send_telem(void)
+{
+  int32_t v[4];
+  uint8_t i;
+
+  if (g_proto_telem == 0u)
+  {
+    return;
+  }
+
+  for (i = 0u; i < 4u; i++)
+  {
+    v[i] = (int32_t)(((int64_t)g_enc_delta[i] * 50000) / APP_ODOM_COUNTS_PER_M);
+  }
+
+  uart_printf("E,%ld,%ld,%ld,%ld,%ld,%ld,%ld,%ld\r\n",
+              (long)v[0], (long)v[1], (long)v[2], (long)v[3],
+              (long)g_odom_mm[0], (long)g_odom_mm[1],
+              (long)g_odom_mm[2], (long)g_odom_mm[3]);
+}
+
+/* ==========================================================================
  *  USART1 non-blocking byte receive (polled, no interrupt vector; same approach
  *  as uart_getc in bench.c)
  * ========================================================================== */
 
 static int app_getc(char *c)
 {
-  volatile uint32_t tmp;
-
-  /* Clear an overrun error first, otherwise RXNE never gets set again */
-  if (__HAL_UART_GET_FLAG(&huart1, UART_FLAG_ORE) != RESET)
+  if (g_rx_tail == g_rx_head)
   {
-    tmp = huart1.Instance->SR;
-    tmp = huart1.Instance->DR;
-    (void)tmp;
+    return 0;
   }
 
-  if (__HAL_UART_GET_FLAG(&huart1, UART_FLAG_RXNE) != RESET)
-  {
-    *c = (char)(huart1.Instance->DR & 0xFFu);
-    return 1;
-  }
+  *c = (char)g_rx_buf[g_rx_tail];
+  g_rx_tail = (uint16_t)((g_rx_tail + 1u) % APP_RX_RING);
+  return 1;
+}
 
-  return 0;
+/* USART1 interrupt: fetch the byte first (that also clears ORE), then queue it. */
+void USART1_IRQHandler(void)
+{
+  uint32_t sr = huart1.Instance->SR;
+
+  if ((sr & (USART_SR_RXNE | USART_SR_ORE | USART_SR_FE | USART_SR_NE)) != 0u)
+  {
+    uint8_t byte = (uint8_t)(huart1.Instance->DR & 0xFFu);
+    uint16_t next = (uint16_t)((g_rx_head + 1u) % APP_RX_RING);
+
+    if ((sr & (USART_SR_ORE | USART_SR_FE | USART_SR_NE)) != 0u)
+    {
+      g_rx_errors++;
+    }
+    if (next != g_rx_tail)
+    {
+      g_rx_buf[g_rx_head] = byte;
+      g_rx_head           = next;
+    }
+  }
+}
+
+/* Enable the interrupt after the UART is initialised (main.c owns the peripheral). */
+static void app_uart_rx_init(void)
+{
+  g_rx_head   = 0u;
+  g_rx_tail   = 0u;
+  g_rx_errors = 0u;
+  huart1.Instance->CR1 |= USART_CR1_RXNEIE;
+  NVIC_SetPriority(USART1_IRQn, 5u);
+  HAL_NVIC_EnableIRQ(USART1_IRQn);
 }
 
 /* ==========================================================================
@@ -1285,6 +1564,7 @@ static void app_revoke_timeout(uint32_t now)
   g_speed_mm_s     = 0;
   g_cl             = 0u;
   g_speed_entry    = 0u;
+  g_proto_drive    = 0u;
   app_cl_reset();
   g_state          = APP_ST_DISABLED;
   app_output_disabled();
@@ -1313,7 +1593,7 @@ static void app_tick_20ms(uint32_t now)
 
     case APP_ST_ARMED:
       app_output_armed();
-      if ((g_duty == 0u) && (g_speed_mm_s == 0u))
+      if ((g_duty == 0u) && (g_speed_mm_s == 0u) && (g_proto_drive == 0u))
       {
         break;                                  /* no duty and no speed target: do not start */
       }
@@ -1340,7 +1620,7 @@ static void app_tick_20ms(uint32_t now)
       {
         app_revoke_timeout(now);
       }
-      else if ((g_duty == 0u) && (g_speed_mm_s == 0u))
+      else if ((g_duty == 0u) && (g_speed_mm_s == 0u) && (g_proto_drive == 0u))
       {
         g_state = APP_ST_ARMED;
         app_output_armed();
@@ -1623,6 +1903,7 @@ static void app_handle_cmd(char c)
       g_cl          = 0u;
       g_speed_mm_s  = 0;
       g_speed_entry = 0u;
+      g_proto_drive = 0u;
       app_cl_reset();
       uart_printf("[A02] cl: OFF -> open loop, duty=%u%%\r\n", (unsigned)g_duty);
       break;
@@ -1708,7 +1989,23 @@ void app_single_wheel_run(void)
   {
     while (app_getc(&c) != 0)
     {
-      app_handle_cmd(c);
+      uint8_t byte = (uint8_t)c;
+
+      /* A protocol frame always starts with an uppercase letter, while every CLI
+       * command is lowercase: keep the frame away from the CLI byte handler. */
+      if ((byte == 'V') || (byte == 'S') || (byte == 'M') || (byte == 'P'))
+      {
+        g_skip_cli = 1u;
+      }
+      if ((g_skip_cli == 0u) && (app_proto_cli_locked(HAL_GetTick()) == 0u))
+      {
+        app_handle_cmd(c);
+      }
+      (void)app_proto_feed(byte, HAL_GetTick());
+      if (byte == '\n')
+      {
+        g_skip_cli = 0u;
+      }
     }
 
     now = HAL_GetTick();
@@ -1731,7 +2028,7 @@ void app_single_wheel_run(void)
       app_tick_20ms(now);
     }
 
-    if ((g_state != APP_ST_DISABLED) &&
+    if ((g_state != APP_ST_DISABLED) && (g_proto_telem == 0u) &&
         ((HAL_GetTick() - t_status) >= APP_STATUS_MS))
     {
       t_status = HAL_GetTick();
