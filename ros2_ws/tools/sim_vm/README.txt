@@ -105,9 +105,25 @@ auto-arms the firmware, so the bridge does not need a manual 'g'/'enable'.
 
 0. On the Windows host: close whatever holds COM6 (serial_console.py,
    a02_wheel_raw_check.py, ...). Only one side may own the port.
-   In VMware: VM > Removable Devices > "USB-SERIAL CH340" > Connect
-   (it asks to disconnect it from the host first). The lidar is a different
-   CH340 (1a86:7522); the STM32 board is 1a86:7523.
+   The VM runs on VirtualBox. Attach the board through the VM menu:
+   Devices > USB > "USB-SERIAL CH340" (vendor 1a86, product 7523). It is
+   captured from the host as soon as you click it.
+   One-off VirtualBox setup, if the entry is missing or greyed out:
+     * install the VirtualBox Extension Pack on the host and the matching
+       Guest Additions in the guest;
+     * VM settings > USB: tick "Enable USB Controller" and pick USB 3.0 (xHCI),
+       then add a USB filter for 1a86:7523 (optional but makes it auto-attach);
+     * the lidar is a different CH340 (1a86:7522); the STM32 board is 1a86:7523.
+   In the guest, "lsusb" must show "1a86:7523" before /dev/ttyUSB* appears.
+
+   Shared folder: the kit paths below assume VirtualBox auto-mounts the host
+   folder E:\vmshare as /media/sf_vmshare (VM settings > Shared Folders, name
+   "vmshare", Mount point /media/sf_vmshare, Auto-mount on). The guest user
+   must be in the "vboxsf" group:
+     sudo usermod -aG vboxsf $USER      (log out/in once)
+   If the kit lives somewhere else, the scripts work from any path, e.g.:
+     KIT=$(dirname "$(find /media /mnt -maxdepth 3 -name run_bridge_real.sh 2>/dev/null | head -n 1)")
+     bash "$KIT/run_bridge_real.sh"
 
 1. In the VM, create the stable device name (once per VM):
 
@@ -203,8 +219,12 @@ Troubleshooting
 
 Real-board mode specific:
 * run_bridge_real.sh says "/dev/ttySTM32 does not exist" -> the CH340 is not
-    attached to the VM (VM > Removable Devices > USB-SERIAL CH340 > Connect) or
-    the udev rule was never installed: sudo bash setup_stm32_link.sh.
+    attached to the VM (VirtualBox: Devices > USB > USB-SERIAL CH340; check
+    "lsusb" inside the guest) or the udev rule was never installed:
+    sudo bash setup_stm32_link.sh.
+* The kit is not under /media/sf_vmshare (different shared-folder name or a
+    copied tree) -> the scripts are path-independent, run them from wherever
+    the kit lives. find /media /mnt -maxdepth 3 -name run_bridge_real.sh
 * "Permission denied: '/dev/ttySTM32'" -> add yourself to dialout:
     sudo usermod -aG dialout $USER, then log out and back in ("newgrp dialout"
     only patches the current shell).
