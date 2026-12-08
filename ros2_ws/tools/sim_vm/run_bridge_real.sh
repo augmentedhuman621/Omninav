@@ -79,11 +79,21 @@ echo "-- real STM32 on $DEV @ $BAUD 8N1"
 ls -l "$DEV"
 echo "-- start stm32_bridge (owner of /odom + TF odom->base_link); Ctrl+C stops it"
 echo "   NOTE: any /cmd_vel now spins the motors."
+echo "   Geometry: half_wheelbase_mm=100 half_track_mm=105 (same as A-02 firmware constants)"
 
+# ★ Keep half_wheelbase_mm / half_track_mm equal to the firmware's
+#   APP_ODOM_HALF_BASE_MM (100) and APP_ODOM_HALF_TRACK_MM (105). The firmware
+#   interprets the incoming "V,vx,vy,w" with those numbers, and the bridge must
+#   interpret the "E" distances with the same lever arm, or /odom yaw is scaled
+#   by (firmware L / bridge L). The C core default is still the 150/150
+#   placeholder from contract section 6; the real chassis still needs a
+#   tape-measure calibration, after which both sides must be updated together.
 exec ros2 run stm32_bridge stm32_bridge --ros-args \
   -p serial_port:="$DEV" \
   -p baudrate:="$BAUD" \
   -p send_reset_on_start:=true \
   -p publish_tf:=true \
   -p odom_topic:=odom \
-  -p cmd_vel_topic:=cmd_vel
+  -p cmd_vel_topic:=cmd_vel \
+  -p half_wheelbase_mm:=100 \
+  -p half_track_mm:=105

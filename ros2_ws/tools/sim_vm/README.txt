@@ -168,8 +168,14 @@ SAFETY / caveats specific to the real board:
     silent (no error); "A,..." frames go to /diagnostics at 1 Hz.
   * Only one /odom owner: do not run run_bridge_sim.sh or Gazebo's
     gazebo_odom at the same time as run_bridge_real.sh.
-  * Geometry comes from the C core defaults (half wheelbase 100 mm, half track
-    105 mm); override with -p half_wheelbase_mm:=... if the chassis changes.
+  * Geometry: run_bridge_real.sh passes half_wheelbase_mm:=100 and
+    half_track_mm:=105, matching the A-02 firmware constants
+    (APP_ODOM_HALF_BASE_MM / APP_ODOM_HALF_TRACK_MM, CAD 200/210 mm) so the
+    upper and lower computers interpret "V" and "E" frames with the same lever
+    arm. The C-core default is still the 150/150 placeholder (contract section
+    6); if you change one side, change the other too, otherwise /odom yaw is
+    off by the (firmware L / bridge L) ratio. These numbers are still to be
+    tape-measured; override both with -p if the real chassis differs.
 
 Troubleshooting
 ---------------
