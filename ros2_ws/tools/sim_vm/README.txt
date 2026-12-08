@@ -103,6 +103,37 @@ production parser, answers "reset" with "A,reset", and streams 50 Hz "E,..."
 frames (4 wheel speeds in mm/s + 4 cumulative distances in mm). A "V" frame
 auto-arms the firmware, so the bridge does not need a manual 'g'/'enable'.
 
+Alternative link: external USB-TTL adapter on USART1
+----------------------------------------------------
+If only a USB-TTL adapter (USB on one end, pins on the other) is at hand, wire
+it to USART1 instead of using the board's USB port:
+
+  adapter TXD --[ 1 kOhm ]--> PA10   USART1_RX. PA10 also carries the on-board
+                                     CH340C TXD, which idles driven HIGH, so the
+                                     series resistor keeps the two push-pull
+                                     outputs from fighting (~3 mA instead of tens
+                                     of mA); the adapter still pulls PA10 to a
+                                     valid low and 115200 is unaffected.
+  adapter RXD --------------> PA9    USART1_TX; a second receiver is harmless.
+  adapter GND --------------> board GND
+  adapter VCC/5V/3V3 -------> leave open (the board has its own supply)
+  adapter level jumper -----> 3.3 V if selectable (5 V also works: PA10 is FT)
+
+  * Keep the board's own "USB转串口" port UNPLUGGED. With no USB host attached
+    the CH340C only holds PA10 idle-high, which is exactly what the series
+    resistor covers; plugging both would put a second master on the same UART.
+  * B0/B1 jumpers must both stay at 0. B0=1 boots the chip into the serial
+    bootloader, which prints nothing on USART1 and looks like a dead board
+    (06_STM32下位机开发方案.md section 10, pit 20). P5 (USART2/RS485) is not
+    involved: the A-02 firmware never initialises USART2, so PA2/PA3 stay silent.
+  * The adapter chip decides the USB ids: classic CH340 = 1a86:7523, CP2102 =
+    10c4:ea60, FT232 = 0403:6001, PL2303 = 067b:2303, CH340K = 1a86:7522.
+    setup_stm32_link.sh detects the attached device by itself and generates the
+    matching rule; when several devices are attached, pass VIDPID=<vid>:<pid>
+    (ids come from "lsusb").
+  * Everything downstream is unchanged: run_bridge_real.sh still opens
+    /dev/ttySTM32 and the same 115200 8N1 protocol applies.
+
 0. On the Windows host: close whatever holds COM6 (serial_console.py,
    a02_wheel_raw_check.py, ...). Only one side may own the port.
    The VM runs on VirtualBox. Attach the board through the VM menu:
@@ -131,8 +162,9 @@ auto-arms the firmware, so the bridge does not need a manual 'g'/'enable'.
      sudo bash /media/sf_vmshare/omninav_bridge_sim/setup_stm32_link.sh
      ls -l /dev/ttySTM32                 # -> symlink to ttyUSBx
 
-   It installs /etc/udev/rules.d/99-omninav-stm32.rules for 1a86:7523 only, and
-   warns if your user is missing from the "dialout" group (then run
+   It installs /etc/udev/rules.d/99-omninav-stm32.rules for the attached adapter
+   (auto-detected; pass VIDPID=<vid>:<pid> when several devices are attached),
+   and warns if your user is missing from the "dialout" group (then run
    "sudo usermod -aG dialout $USER" and log out/in).
 
 2. Start the bridge (terminal A, one-off setup_bridge_env.sh from Step 1 is

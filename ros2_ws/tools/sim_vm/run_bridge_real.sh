@@ -30,10 +30,10 @@ export OMNINAV_CORE_SO="$CORE_SO"
 # --- device checks (before ROS is started, so failures are readable) ----------
 if [ ! -e "$DEV" ]; then
   echo "!! $DEV does not exist." >&2
-  echo "   Attach the STM32 CH340 (USB 1a86:7523) to this VM first." >&2
-  echo "   VirtualBox: menu Devices > USB > the 'USB-SERIAL CH340' entry" >&2
-  echo "   (the Windows host must release COM6 first; enable the USB 2.0/3.0" >&2
-  echo "   controller and the Extension Pack in the VM settings once)." >&2
+  echo "   Attach the board's CH340 (USB 1a86:7523) or your USB-TTL adapter to" >&2
+  echo "   this VM first. VirtualBox: menu Devices > USB > the matching entry" >&2
+  echo "   (for the board port the Windows host must release COM6; enable the" >&2
+  echo "   USB 2.0/3.0 controller and the Extension Pack once in VM settings)." >&2
   echo "   Then run:  sudo bash $KIT_DIR/setup_stm32_link.sh" >&2
   echo "   Devices currently present:" >&2
   ls -l /dev/ttyUSB* /dev/ttyACM* 2>/dev/null >&2 || echo "   (none)" >&2
