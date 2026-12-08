@@ -158,6 +158,15 @@ auto-arms the firmware, so the bridge does not need a manual 'g'/'enable'.
    still fully verifiable.
 
 SAFETY / caveats specific to the real board:
+  * DTR/RTS: opening a serial port normally asserts both modem lines (pyserial
+    defaults _dtr_state/_rts_state to True and applies them when dsrdtr/rtscts
+    are off), and on this STM32F103 board the CH340 DTR/RTS feed the one-key
+    download circuit (BOOT0/NRST), so an asserted line can reset the MCU or hold
+    it in the serial bootloader. stm32_bridge now deasserts dtr/rts right after
+    open; if you open the port with any other tool, do the same (Windows:
+    DtrEnable=false, RtsEnable=false BEFORE Open()). If you copied this kit
+    before 2026-12-07, re-run setup_bridge_env.sh so the ws package is rebuilt
+    with the fix.
   * Keep the robot lifted for the first /cmd_vel test: the firmware auto-arms on
     the first V frame and the wheels will spin at the commanded speed.
   * While the bridge owns the port, the firmware's text CLI is locked for 2 s

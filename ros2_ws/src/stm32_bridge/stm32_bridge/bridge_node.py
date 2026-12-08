@@ -339,7 +339,7 @@ class Stm32Bridge(Node):
             # ★ rtscts/dsrdtr/xonxoff are all explicitly disabled: the contract requires "no flow control",
             #   and once DTR/RTS are asserted, a CH340 wired to EN/IO0 pulls the peer chip into download mode
             #   (that is how this project's vision-module comm board got bricked into `key_long_down!!`).
-            return serial.Serial(
+            port = serial.Serial(
                 port=self._port,
                 baudrate=self._baudrate,
                 bytesize=serial.EIGHTBITS,
@@ -351,6 +351,19 @@ class Stm32Bridge(Node):
                 rtscts=False,
                 dsrdtr=False,
             )
+            # ★★ 2026-12 bug fix: disabling flow control is NOT enough. pyserial's serialutil defaults
+            #    _rts_state/_dtr_state to True, and serialposix.open() calls _update_dtr_state() /
+            #    _update_rts_state() whenever dsrdtr/rtscts are False -- i.e. the lines are ASSERTED on open
+            #    (on Linux/Windows alike). The A-02 STM32F103 board's CH340 is wired into the one-key
+            #    download circuit (BOOT0/NRST), so an asserted line can reset the MCU or hold it in the
+            #    serial bootloader, which then looks like "no E frames". Deassert them right after open.
+            #    Wrapped because pty / some platforms reject modem-line ioctls.
+            try:
+                port.dtr = False
+                port.rts = False
+            except (OSError, serial.SerialException):
+                pass
+            return port
         except Exception as exc:  # serial.SerialException and others
             raise RuntimeError(
                 "Cannot open serial port %s @ %d: %s\n"
